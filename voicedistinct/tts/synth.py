@@ -1,0 +1,102 @@
+import hashlib
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
+
+from ..attribution.anchors import strip_speech_tag
+from .base import TTSBackend, VoiceSpec
+
+
+@dataclass
+class SynthOutcome:
+    wav_paths: list[Path] = field(default_factory=list)
+    synthesized: int = 0
+    cached: int = 0
+    failed: list[tuple[int, str]] = field(default_factory=list)
+
+
+@lru_cache(maxsize=128)
+def _ref_fingerprint(path_str: str, mtime_ns: int) -> str:
+    return hashlib.sha256(Path(path_str).read_bytes()).hexdigest()[:16]
+
+
+def _voice_fingerprint(voice: VoiceSpec) -> str:
+    ref = ""
+    if voice.kind == "reference" and voice.ref_audio:
+        p = Path(voice.ref_audio)
+        ref = _ref_fingerprint(str(p), p.stat().st_mtime_ns)
+    return "\x00".join([voice.kind, voice.voice_id, ref, voice.ref_text, voice.style])
+
+
+def cache_key(backend: TTSBackend, seg: dict, voice: VoiceSpec) -> str:
+    parts = [
+        backend.name, backend.model_id, seg["text"], seg["speaker"],
+        seg.get("instruct", ""), _voice_fingerprint(voice),
+    ]
+    return hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()[:32]
+
+
+def _normalize_text(text: str) -> str:
+    text = text.strip()
+    if text and text[-1] not in "。！？.!?…~～”」』":
+        text += "。"
+    return text
+
+
+def synth_chapter(
+    backend: TTSBackend,
+    segments: list[dict],
+    voices: dict[str, VoiceSpec],
+    cache_dir: Path,
+    *,
+    concurrency: int = 3,
+    on_progress=None,
+) -> SynthOutcome:
+    """按段合成，哈希缓存命中则跳过；失败段记录后继续，重跑即续传。"""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    outcome = SynthOutcome()
+    lock = threading.Lock()
+
+    jobs = []
+    for seg in segments:
+        text = seg["text"]
+        if seg["kind"] == "narration":
+            text = strip_speech_tag(text)
+        text = _normalize_text(text)
+        if not text:
+            continue
+        voice = voices.get(seg["speaker"]) or VoiceSpec(seg["speaker"])
+        key = cache_key(backend, {**seg, "text": text}, voice)
+        jobs.append((seg, text, voice, cache_dir / f"{key}.wav"))
+
+    def run(job):
+        seg, text, voice, wav_path = job
+        if wav_path.exists() and wav_path.stat().st_size > 0:
+            return seg["index"], wav_path, True, ""
+        try:
+            data = backend.synthesize(text, voice, seg.get("instruct", ""))
+            tmp = wav_path.with_suffix(f".{threading.get_ident()}.tmp")
+            tmp.write_bytes(data)
+            tmp.replace(wav_path)
+            return seg["index"], wav_path, False, ""
+        except Exception as exc:
+            return seg["index"], wav_path, False, str(exc)
+
+    done = 0
+    with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
+        for idx, wav_path, cached, error in pool.map(run, jobs):
+            with lock:
+                done += 1
+                if error:
+                    outcome.failed.append((idx, error))
+                else:
+                    outcome.wav_paths.append(wav_path)
+                    if cached:
+                        outcome.cached += 1
+                    else:
+                        outcome.synthesized += 1
+                if on_progress:
+                    on_progress(done, len(jobs), idx, cached, error)
+    return outcome

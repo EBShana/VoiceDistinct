@@ -1,0 +1,9 @@
+services:
+  app:
+    build: .
+    env_file: .env
+    environment:
+      DATA_DIR: /data
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - ./data:/data

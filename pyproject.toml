@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voicedistinct"
+version = "0.1.0"
+description = "轻小说多角色有声书生成器：AI 说话人归属 + 多音色 TTS"
+requires-python = ">=3.10"
+dependencies = [
+    "ebooklib>=0.18",
+    "beautifulsoup4>=4.12",
+    "charset-normalizer>=3.0",
+    "httpx>=0.27",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+voicedistinct = "voicedistinct.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["voicedistinct*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

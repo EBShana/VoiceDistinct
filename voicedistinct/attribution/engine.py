@@ -1,0 +1,121 @@
+import difflib
+import json
+
+from ..llm import LLMClient
+from ..models import Character, Segment
+from .anchors import build_name_map, detect_anchor
+from .parity import LineState, apply_vocative, build_runs, verify_runs
+from .segmenter import split_units
+
+ANNOTATE_SYSTEM_PROMPT = """你是中文有声书朗读导演。为小说片段中未标注的对话判断说话人，并给出声音导演指令。
+已知角色（含别称）会一并提供。片段按行编号：[旁白]是叙述，[对话]是台词；带"已标注"的对话是锚点，不可更改。
+只返回合法 JSON，格式：
+{"lines":[{"i":行号,"speaker":"角色正式名或路人","instruct":"8-15字声音指令"}]}
+归属优先级：
+1. 双人对话默认一人一句交替；仅在有证据时偏离。
+2. 明确的"姓名/别称 + 说/道/问/答"等发声标记。
+3. 场景轮次、称呼关系、代词指向和角色说话习惯。
+4. 同一角色被动作描写打断后继续说话，应恢复为该角色。
+5. 书信、屏幕文字、系统提示、广播、歌词和未出声的心声归旁白，不要标注为对话说话人。
+6. 真正说出口但身份无法确定的台词归"路人"；speaker 只能是已知角色正式名或"路人"，不得新造名字。
+instruct 描述声音而非身体动作（如"压低声音，急促而坚定"），每句独立完整，不用"继续""仍然"等依赖上下文的词。"""
+
+
+def _fuzzy_speaker(name: str, name_map: dict[str, str]) -> str:
+    if name in ("旁白", "路人"):
+        return name
+    if name in name_map:
+        return name_map[name]
+    close = difflib.get_close_matches(name, list(name_map), n=1, cutoff=0.6)
+    if close:
+        return name_map[close[0]]
+    return "路人"
+
+
+def _call_llm(client, units, states, characters) -> list[dict]:
+    roster = [
+        {
+            "name": c.name,
+            "aliases": c.aliases,
+            "gender": c.gender,
+            "speaking_style": c.speaking_style,
+        }
+        for c in characters
+        if c.role != "special"
+    ]
+    lines = []
+    for i, u in enumerate(units):
+        if u.kind == "narration":
+            lines.append(f"[{i}] 旁白：{u.text}")
+        elif states[i].speaker:
+            lines.append(f"[{i}] 对话（已标注：{states[i].speaker}）：{u.text}")
+        else:
+            lines.append(f"[{i}] 对话：{u.text}")
+    user = (
+        f"已知角色：{json.dumps(roster, ensure_ascii=False)}\n\n"
+        "片段：\n" + "\n".join(lines)
+    )
+    data = client.chat_json(ANNOTATE_SYSTEM_PROMPT, user)
+    items = data.get("lines") if isinstance(data, dict) else data
+    return [it for it in (items or []) if isinstance(it, dict)]
+
+
+def annotate_chapter(
+    client: LLMClient | None, text: str, characters: list[Character]
+) -> list[Segment]:
+    units = split_units(text)
+    name_map = build_name_map(characters)
+    states: dict[int, LineState] = {}
+    last_speaker: str | None = None
+    for i, u in enumerate(units):
+        if u.kind != "dialogue":
+            continue
+        prev = units[i - 1].text if i > 0 and units[i - 1].kind == "narration" else ""
+        nxt = (
+            units[i + 1].text
+            if i + 1 < len(units) and units[i + 1].kind == "narration"
+            else ""
+        )
+        state = LineState(unit_index=i, text=u.text)
+        anchor = detect_anchor(prev, nxt, name_map, last_speaker, characters)
+        if anchor:
+            state.speaker, state.source = anchor
+            state.confidence = 0.98
+            state.anchored = True
+            last_speaker = state.speaker
+        states[i] = state
+
+    unknown = [i for i, s in states.items() if s.speaker is None]
+    if unknown and client is not None:
+        for item in _call_llm(client, units, states, characters):
+            i = item.get("i")
+            if i in states and states[i].speaker is None:
+                speaker = _fuzzy_speaker(str(item.get("speaker", "")), name_map)
+                states[i].speaker = speaker
+                states[i].source = "llm"
+                states[i].confidence = 0.5 if speaker == "路人" else 0.75
+                states[i].instruct = str(item.get("instruct", ""))[:60]
+
+    runs = build_runs(units, states)
+    for run in runs:
+        apply_vocative(run, name_map)
+    verify_runs(runs)
+
+    segments: list[Segment] = []
+    for i, u in enumerate(units):
+        if u.kind == "narration":
+            segments.append(
+                Segment(len(segments), "narration", u.text, "旁白", 1.0, "rule", "平稳叙述")
+            )
+        else:
+            s = states[i]
+            speaker = s.speaker or "路人"
+            confidence = s.confidence or 0.5
+            segments.append(
+                Segment(
+                    len(segments), "dialogue", u.text, speaker, confidence,
+                    s.source or "fallback", s.instruct,
+                    s.needs_review or confidence < 0.7,
+                )
+            )
+    return segments

@@ -1,0 +1,423 @@
+import argparse
+import json
+from pathlib import Path
+
+from .config import Settings
+from .models import Character
+from .parsing import load_book
+from .store import Store
+from .voices import import_asset
+
+
+def _open_store(settings: Settings) -> Store:
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    return Store(settings.data_dir / "voicedistinct.db")
+
+
+def _cmd_parse(args) -> int:
+    book = load_book(args.path)
+    total = sum(len(c.text) for c in book.chapters)
+    author = f"  作者：{book.author}" if book.author else ""
+    print(f"《{book.title}》{author}")
+    print(f"共 {len(book.chapters)} 章 · {total} 字")
+    for c in book.chapters:
+        print(f"  [{c.index + 1:02d}] {c.title}（{len(c.text)} 字）")
+    if args.json:
+        data = {
+            "title": book.title,
+            "author": book.author,
+            "source_path": book.source_path,
+            "chapters": [
+                {"index": c.index, "title": c.title, "text": c.text}
+                for c in book.chapters
+            ],
+        }
+        out = Path(args.json)
+        out.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        print(f"已写入：{out}")
+    return 0
+
+
+def _cmd_characters(args) -> int:
+    from .characters import build_roster
+    from .llm import LLMClient
+
+    settings = Settings.from_env()
+    settings.require_llm_key()
+    book = load_book(args.path)
+    store = _open_store(settings)
+    book_id = store.add_book(book)
+    client = LLMClient(settings.llm_base_url, settings.llm_api_key, settings.llm_model)
+    try:
+        roster = build_roster(client, book, chapter_budget=args.budget)
+    finally:
+        client.close()
+    store.save_characters(
+        book_id,
+        [*roster, Character(name="旁白", role="special"), Character(name="路人", role="special")],
+    )
+    print(f"《{book.title}》角色表（{len(roster)} 个角色 + 旁白/路人）")
+    for c in roster:
+        aliases = f"（{'/'.join(c.aliases)}）" if c.aliases else ""
+        print(f"  {c.name}{aliases}  {c.gender}  {c.role}  首见于第{c.first_chapter + 1}章")
+        if c.speaking_style:
+            print(f"      语癖：{c.speaking_style}")
+    print(
+        f"LLM 用量：输入 {client.total_prompt_tokens} tokens / "
+        f"输出 {client.total_completion_tokens} tokens"
+    )
+    store.close()
+    return 0
+
+
+def _cmd_annotate(args) -> int:
+    from .attribution import annotate_chapter
+    from .llm import LLMClient
+
+    settings = Settings.from_env()
+    settings.require_llm_key()
+    book = load_book(args.path)
+    store = _open_store(settings)
+    book_id = store.get_book_id(str(Path(args.path).resolve()))
+    if book_id is None:
+        raise SystemExit(f"书籍未导入：{args.path}（先运行 characters 命令）")
+    rows = store.list_characters(book_id)
+    characters = [
+        Character(
+            name=r["name"], aliases=r["aliases"], gender=r["gender"], age=r["age"],
+            personality=r["personality"], speaking_style=r["speaking_style"],
+            role=r["role"], first_chapter=r["first_chapter"],
+        )
+        for r in rows
+    ]
+    chapters = book.chapters
+    if args.chapter is not None:
+        chapters = [c for c in chapters if c.index == args.chapter - 1]
+        if not chapters:
+            raise SystemExit(f"章节不存在：第{args.chapter}章（共{len(book.chapters)}章）")
+
+    client = LLMClient(settings.llm_base_url, settings.llm_api_key, settings.llm_model)
+    all_segments = []
+    try:
+        for ch in chapters:
+            segments = annotate_chapter(client, ch.text, characters)
+            store.save_segments(book_id, ch.index, segments)
+            all_segments.extend(
+                {**_segment_dict(s), "chapter": ch.index, "chapter_title": ch.title}
+                for s in segments
+            )
+            dialogue = [s for s in segments if s.kind == "dialogue"]
+            review = [s for s in dialogue if s.needs_review]
+            print(f"[{ch.index + 1:02d}] {ch.title}：{len(segments)} 段，"
+                  f"对话 {len(dialogue)} 句，待复核 {len(review)} 句")
+            for s in dialogue:
+                mark = " ⚠" if s.needs_review else ""
+                print(f"    {s.speaker}（{s.source} {s.confidence:.2f}）{mark}：{s.text}")
+    finally:
+        client.close()
+    print(
+        f"LLM 用量：输入 {client.total_prompt_tokens} tokens / "
+        f"输出 {client.total_completion_tokens} tokens"
+    )
+    if args.json:
+        out = Path(args.json)
+        out.write_text(
+            json.dumps(all_segments, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        print(f"已写入：{out}")
+    store.close()
+    return 0
+
+
+def _segment_dict(s) -> dict:
+    return {
+        "index": s.index, "kind": s.kind, "text": s.text, "speaker": s.speaker,
+        "confidence": s.confidence, "source": s.source, "instruct": s.instruct,
+        "needs_review": s.needs_review,
+    }
+
+
+def _cmd_synth(args) -> int:
+    import re
+    import time
+
+    from .audio import assemble_chapter
+    from .tts import build_backend, resolve_voices, synth_chapter
+
+    settings = Settings.from_env()
+    book = load_book(args.path)
+    store = _open_store(settings)
+    book_id = store.get_book_id(str(Path(args.path).resolve()))
+    if book_id is None:
+        raise SystemExit(f"书籍未导入：{args.path}（先运行 characters 命令）")
+
+    backend = build_backend(args.backend or settings.tts_backend, settings)
+    voices, warnings = resolve_voices(
+        store, book_id, backend, narrator_voice=settings.narrator_voice
+    )
+    for w in warnings:
+        print(f"⚠ {w}")
+    unmapped = [
+        n for n, v in voices.items()
+        if v.kind == "preset" and n not in ("旁白", "路人")
+    ]
+    if unmapped:
+        print(f"提示：{'、'.join(unmapped)} 使用默认音色（voices assign 可定制）")
+
+    chapters = book.chapters
+    if args.chapter is not None:
+        chapters = [c for c in chapters if c.index == args.chapter - 1]
+        if not chapters:
+            raise SystemExit(f"章节不存在：第{args.chapter}章")
+
+    out_dir = Path(args.out) if args.out else settings.data_dir / "audiobooks" / re.sub(
+        r'[\\/:*?"<>|]', "_", book.title
+    )
+    cache_dir = settings.data_dir / "cache" / backend.name
+    concurrency = args.concurrency or settings.tts_concurrency
+    total_duration = 0.0
+    total_synth = total_cached = 0
+    started = time.time()
+    try:
+        for ch in chapters:
+            segments = store.list_segments(book_id, ch.index)
+            if not segments:
+                raise SystemExit(f"第{ch.index + 1}章未标注（先运行 annotate 命令）")
+
+            def progress(done, total, idx, cached, error, _ch=ch):
+                if error:
+                    print(f"  [{_ch.index + 1:02d}] 段{idx} 失败：{error}")
+                elif done % 10 == 0 or done == total:
+                    print(f"  [{_ch.index + 1:02d}] {done}/{total}（{'缓存命中' if cached else '新合成'}）")
+
+            outcome = synth_chapter(
+                backend, segments, voices, cache_dir,
+                concurrency=concurrency, on_progress=progress,
+            )
+            total_synth += outcome.synthesized
+            total_cached += outcome.cached
+            if outcome.failed:
+                print(f"第{ch.index + 1}章有 {len(outcome.failed)} 段失败，已缓存成功段，重跑即续传")
+                return 1
+            safe_title = re.sub(r'[\\/:*?"<>|]', "_", ch.title)
+            mp3 = out_dir / f"{ch.index + 1:02d}_{safe_title}.mp3"
+            duration = assemble_chapter(outcome.wav_paths, mp3, pause=args.pause)
+            total_duration += duration
+            print(f"[{ch.index + 1:02d}] {ch.title} → {mp3}（{duration:.1f}s）")
+    finally:
+        backend.close()
+        store.close()
+    elapsed = time.time() - started
+    print(
+        f"完成：{len(chapters)} 章 · 音频 {total_duration / 60:.1f} 分钟 · "
+        f"新合成 {total_synth} 段 / 缓存 {total_cached} 段 · 耗时 {elapsed:.0f}s"
+    )
+    if hasattr(backend, "total_prompt_tokens"):
+        print(
+            f"TTS 用量：输入 {backend.total_prompt_tokens} tokens / "
+            f"输出 {backend.total_completion_tokens} tokens"
+        )
+    print(f"输出目录：{out_dir}")
+    return 0
+
+
+def _cmd_run(args) -> int:
+    from argparse import Namespace
+
+    settings = Settings.from_env()
+    settings.require_llm_key()
+    book = load_book(args.path)
+    resolved = str(Path(args.path).resolve())
+    store = _open_store(settings)
+    book_id = store.get_book_id(resolved)
+    has_characters = book_id is not None and bool(store.list_characters(book_id))
+    annotated = set()
+    if book_id is not None:
+        annotated = {s["chapter_idx"] for s in store.list_segments(book_id)}
+    store.close()
+
+    print("── 阶段 1/3：角色识别 ──")
+    if has_characters:
+        print("角色表已存在，跳过（如需重新提取请单独运行 characters 命令）")
+    else:
+        rc = _cmd_characters(Namespace(path=args.path, budget=args.budget))
+        if rc:
+            return rc
+
+    print("── 阶段 2/3：说话人归属 ──")
+    if len(annotated) >= len(book.chapters):
+        print("全部章节已标注，跳过（如需重新标注请单独运行 annotate 命令）")
+    else:
+        rc = _cmd_annotate(Namespace(path=args.path, chapter=None, json=None))
+        if rc:
+            return rc
+
+    print("── 阶段 3/3：语音合成 ──")
+    return _cmd_synth(Namespace(
+        path=args.path, chapter=None, backend=args.backend,
+        out=args.out, concurrency=args.concurrency, pause=args.pause,
+    ))
+
+
+def _cmd_evaluate(args) -> int:
+    from .evaluation import evaluate_segments
+
+    settings = Settings.from_env()
+    store = _open_store(settings)
+    book_id = store.get_book_id(str(Path(args.path).resolve()))
+    if book_id is None:
+        raise SystemExit(f"书籍未导入：{args.path}（先运行 characters 命令）")
+    segments = store.list_segments(book_id)
+    store.close()
+    if not segments:
+        raise SystemExit("尚无标注结果（先运行 annotate 命令）")
+    gold = json.loads(Path(args.gold).read_text(encoding="utf-8"))
+    report = evaluate_segments(segments, gold)
+
+    print(f"金标评测：匹配 {report['total']} 句 / 未匹配 {len(report['unmatched'])} 句")
+    print(f"总准确率：{report['correct']}/{report['total']} = {report['accuracy']:.1%}")
+    print("按来源：")
+    for src, g in sorted(report["per_source"].items()):
+        print(f"  {src:<12} {g['correct']}/{g['total']} = {g['accuracy']:.1%}")
+    print("按章节：")
+    for ch, g in sorted(report["per_chapter"].items()):
+        print(f"  第{ch}章    {g['correct']}/{g['total']} = {g['accuracy']:.1%}")
+    rv = report["review"]
+    print(
+        f"复核队列：标记 {rv['flagged']} 句，实际错误 {rv['wrong']} 句，"
+        f"命中 {rv['flagged_wrong']} 句（精确率 {rv['precision']:.0%} / 召回率 {rv['recall']:.0%}）"
+    )
+    if report["errors"]:
+        print("错误明细：")
+        for e in report["errors"]:
+            print(
+                f"  [第{e['chapter']}章] {e['text']}  期望={e['expected']} "
+                f"实际={e['actual']}（{e['source']} {e['confidence']:.2f}）"
+            )
+    for u in report["unmatched"]:
+        print(f"  ⚠ 未匹配：[第{u['chapter']}章] {u['text']}")
+    if args.json:
+        out = Path(args.json)
+        out.write_text(
+            json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        print(f"已写入：{out}")
+    return 0
+
+
+def _cmd_voices(args) -> int:
+    settings = Settings.from_env()
+    store = _open_store(settings)
+    if args.voices_command == "add":
+        asset_id = import_asset(
+            store,
+            name=args.name,
+            kind=args.kind,
+            data_dir=settings.data_dir,
+            path=args.path,
+            voice_id=args.voice_id,
+            ref_text=args.ref_text,
+            description=args.desc,
+        )
+        print(f"已注册音色 [{asset_id}] {args.name}（{args.kind}）")
+    elif args.voices_command == "list":
+        assets = store.list_voice_assets()
+        if not assets:
+            print("（暂无音色资产）")
+        for a in assets:
+            location = a["provider_voice_id"] or a["path"] or ""
+            print(f"  [{a['id']}] {a['name']}  {a['kind']}  {location}")
+    elif args.voices_command == "assign":
+        book_id = store.get_book_id(str(Path(args.book).resolve()))
+        if book_id is None:
+            raise SystemExit(f"书籍未导入：{args.book}（先运行 characters 命令）")
+        asset = store.get_voice_asset(args.voice)
+        if asset is None:
+            raise SystemExit(f"音色不存在：{args.voice}")
+        characters = store.list_characters(book_id)
+        target = next(
+            (c for c in characters if c["name"] == args.character
+             or args.character in c["aliases"]),
+            None,
+        )
+        if target is None:
+            raise SystemExit(f"角色不存在：{args.character}")
+        store.assign_voice(book_id, target["name"], asset["id"])
+        print(f"已映射：{target['name']} → {asset['name']}")
+    store.close()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="voicedistinct", description="轻小说多角色有声书生成器"
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_parse = sub.add_parser("parse", help="解析电子书，输出章节树")
+    p_parse.add_argument("path", help="EPUB / TXT / MD 文件路径")
+    p_parse.add_argument("--json", metavar="OUT", help="将解析结果写入 JSON 文件")
+
+    p_chars = sub.add_parser("characters", help="LLM 提取角色表并入库")
+    p_chars.add_argument("path", help="EPUB / TXT / MD 文件路径")
+    p_chars.add_argument("--budget", type=int, default=4000, help="每章采样字数上限")
+
+    p_anno = sub.add_parser("annotate", help="三层归属引擎标注说话人并入库")
+    p_anno.add_argument("path", help="EPUB / TXT / MD 文件路径")
+    p_anno.add_argument("--chapter", type=int, metavar="N", help="只标注第 N 章（1 起）")
+    p_anno.add_argument("--json", metavar="OUT", help="将标注结果写入 JSON 文件")
+
+    p_synth = sub.add_parser("synth", help="TTS 合成并拼接为章节 MP3")
+    p_synth.add_argument("path", help="EPUB / TXT / MD 文件路径")
+    p_synth.add_argument("--chapter", type=int, metavar="N", help="只合成第 N 章（1 起）")
+    p_synth.add_argument("--backend", choices=["mimo", "qwen_local"], help="覆盖 TTS_BACKEND")
+    p_synth.add_argument("--out", metavar="DIR", help="输出目录（默认 data/audiobooks/<书名>）")
+    p_synth.add_argument("--concurrency", type=int, help="并发请求数（默认 TTS_CONCURRENCY）")
+    p_synth.add_argument("--pause", type=float, default=0.35, help="段间停顿秒数")
+
+    p_run = sub.add_parser("run", help="端到端：角色识别 → 归属标注 → 合成拼接")
+    p_run.add_argument("path", help="EPUB / TXT / MD 文件路径")
+    p_run.add_argument("--budget", type=int, default=4000, help="角色识别每章采样字数上限")
+    p_run.add_argument("--backend", choices=["mimo", "qwen_local"], help="覆盖 TTS_BACKEND")
+    p_run.add_argument("--out", metavar="DIR", help="输出目录")
+    p_run.add_argument("--concurrency", type=int, help="并发请求数")
+    p_run.add_argument("--pause", type=float, default=0.35, help="段间停顿秒数")
+
+    p_eval = sub.add_parser("evaluate", help="金标集评测归属准确率")
+    p_eval.add_argument("path", help="EPUB / TXT / MD 文件路径")
+    p_eval.add_argument("--gold", required=True, metavar="FILE", help="金标 JSON 文件")
+    p_eval.add_argument("--json", metavar="OUT", help="将评测报告写入 JSON 文件")
+
+    p_voices = sub.add_parser("voices", help="音色资产管理")
+    vsub = p_voices.add_subparsers(dest="voices_command", required=True)
+    v_add = vsub.add_parser("add", help="注册音色（参考音 / LoRA / 预设）")
+    v_add.add_argument("--name", required=True, help="音色名称")
+    v_add.add_argument("--kind", default="reference", choices=["reference", "lora", "preset"])
+    v_add.add_argument("path", nargs="?", help="参考音频或 LoRA 文件路径")
+    v_add.add_argument("--voice-id", help="preset 类型的供应商音色 ID")
+    v_add.add_argument("--ref-text", default="", help="参考音频的转写文本（Qwen 克隆需要）")
+    v_add.add_argument("--desc", default="", help="音色描述")
+    vsub.add_parser("list", help="列出音色资产")
+    v_assign = vsub.add_parser("assign", help="角色 → 音色映射")
+    v_assign.add_argument("book", help="书籍文件路径")
+    v_assign.add_argument("character", help="角色名或别称")
+    v_assign.add_argument("voice", help="音色名称")
+
+    args = parser.parse_args(argv)
+    if args.command == "parse":
+        return _cmd_parse(args)
+    if args.command == "characters":
+        return _cmd_characters(args)
+    if args.command == "annotate":
+        return _cmd_annotate(args)
+    if args.command == "synth":
+        return _cmd_synth(args)
+    if args.command == "run":
+        return _cmd_run(args)
+    if args.command == "evaluate":
+        return _cmd_evaluate(args)
+    if args.command == "voices":
+        return _cmd_voices(args)
+    return 1
