@@ -88,7 +88,8 @@ def test_run_end_to_end(pipeline):
     mp3s = list((settings.data_dir / "audiobooks").rglob("*.mp3"))
     assert len(mp3s) == 1
     assert mp3s[0].stat().st_size > 0
-    assert len(backend.calls) == 2
+    assert len(backend.calls) == 3
+    assert backend.calls[0] == "第一章 相遇。"
     assert any("导演" not in c for c in llm.calls)
 
     from voicedistinct.store import Store
@@ -125,3 +126,42 @@ def test_evaluate_after_run(pipeline, tmp_path):
     assert report["total"] == 1
     assert report["accuracy"] == 1.0
     assert report["per_source"]["tag_before"]["correct"] == 1
+
+
+def test_review_fix_resynth_loop(pipeline, capsys):
+    book, settings, _, backend = pipeline
+    assert main(["run", str(book)]) == 0
+    assert len(backend.calls) == 3
+    capsys.readouterr()
+
+    assert main(["review", str(book)]) == 0
+    out = capsys.readouterr().out
+    assert "第1章 段2" in out
+    assert "你也好。" in out
+
+    assert main(["fix", str(book), "1", "2", "亚丝娜"]) == 0
+    from voicedistinct.store import Store
+    store = Store(settings.data_dir / "voicedistinct.db")
+    book_id = store.get_book_id(str(book.resolve()))
+    row = store.list_segments(book_id, 0)[2]
+    assert row["speaker"] == "亚丝娜"
+    assert row["source"] == "manual"
+    assert row["confidence"] == 1.0
+    assert row["needs_review"] is False
+    store.close()
+
+    assert main(["review", str(book)]) == 0
+    assert "没有待复核的对话段" in capsys.readouterr().out
+
+    calls_before = len(backend.calls)
+    assert main(["synth", str(book)]) == 0
+    assert len(backend.calls) == calls_before + 1
+
+
+def test_fix_rejects_unknown_speaker_and_segment(pipeline):
+    book, _, _, _ = pipeline
+    assert main(["run", str(book)]) == 0
+    with pytest.raises(SystemExit, match="角色不存在"):
+        main(["fix", str(book), "1", "2", "不存在"])
+    with pytest.raises(SystemExit, match="段不存在"):
+        main(["fix", str(book), "1", "99", "亚丝娜"])

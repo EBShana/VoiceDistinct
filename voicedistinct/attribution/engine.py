@@ -2,7 +2,7 @@ import difflib
 import json
 
 from ..llm import LLMClient
-from ..models import Character, Segment
+from ..models import PRONOUNS, Character, Segment
 from .anchors import build_name_map, detect_anchor
 from .parity import LineState, apply_vocative, build_runs, verify_runs
 from .segmenter import split_units
@@ -18,7 +18,8 @@ ANNOTATE_SYSTEM_PROMPT = """你是中文有声书朗读导演。为小说片段�
 4. 同一角色被动作描写打断后继续说话，应恢复为该角色。
 5. 书信、屏幕文字、系统提示、广播、歌词和未出声的心声归旁白，不要标注为对话说话人。
 6. 真正说出口但身份无法确定的台词归"路人"；speaker 只能是已知角色正式名或"路人"，不得新造名字。
-instruct 描述声音而非身体动作（如"压低声音，急促而坚定"），每句独立完整，不用"继续""仍然"等依赖上下文的词。"""
+instruct 描述声音而非身体动作（如"压低声音，急促而坚定"），每句独立完整，不用"继续""仍然"等依赖上下文的词。
+字符串值内部禁止使用英文双引号，引用词语一律用中文引号「」，保证 JSON 合法。"""
 
 
 def _fuzzy_speaker(name: str, name_map: dict[str, str]) -> str:
@@ -36,12 +37,12 @@ def _call_llm(client, units, states, characters) -> list[dict]:
     roster = [
         {
             "name": c.name,
-            "aliases": c.aliases,
+            "aliases": [a for a in c.aliases if a not in PRONOUNS],
             "gender": c.gender,
             "speaking_style": c.speaking_style,
         }
         for c in characters
-        if c.role != "special"
+        if c.role != "special" and c.name not in PRONOUNS
     ]
     lines = []
     for i, u in enumerate(units):
@@ -115,7 +116,7 @@ def annotate_chapter(
                 Segment(
                     len(segments), "dialogue", u.text, speaker, confidence,
                     s.source or "fallback", s.instruct,
-                    s.needs_review or confidence < 0.7,
+                    s.needs_review or confidence < 0.8,
                 )
             )
     return segments

@@ -4,6 +4,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import wave
 from pathlib import Path
 
 
@@ -51,21 +52,52 @@ def _loudnorm_measure(wav: Path, target_i: float) -> dict:
     return json.loads(blocks[-1])
 
 
+def _wav_duration(path: Path) -> float:
+    with wave.open(str(path), "rb") as w:
+        return w.getnframes() / w.getframerate()
+
+
+def _srt_time(seconds: float) -> str:
+    ms = round(seconds * 1000)
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def _write_srt(path: Path, wavs: list[Path], texts: list[str], pause: float) -> None:
+    entries = []
+    pos = 0.0
+    for i, (wav, text) in enumerate(zip(wavs, texts)):
+        dur = _wav_duration(wav)
+        entries.append(f"{i + 1}\n{_srt_time(pos)} --> {_srt_time(pos + dur)}\n{text}\n")
+        pos += dur + pause
+    path.write_text("\n".join(entries), encoding="utf-8")
+
+
 def assemble_chapter(
     wav_paths: list[Path],
     out_mp3: Path,
     *,
     pause: float = 0.35,
     target_i: float = -16.0,
+    subtitles: list[str] | None = None,
 ) -> float:
-    """段间插停顿，两遍 loudnorm 归一到目标响度，输出 MP3，返回时长（秒）。"""
+    """段间插停顿，两遍 loudnorm 归一到目标响度，输出 MP3，返回时长（秒）。
+
+    subtitles 与 wav_paths 一一对应时，同步输出同名 .srt（时间轴按段时长+停顿累加）。
+    """
     _require_ffmpeg()
     if not wav_paths:
         raise AssembleError("没有可拼接的音频段")
+    if subtitles is not None and len(subtitles) != len(wav_paths):
+        raise AssembleError("字幕条数与音频段数不一致")
     out_mp3.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix="vd_asm_", dir=out_mp3.parent))
     try:
         normalized = _normalize_batch(wav_paths, tmp)
+        if subtitles is not None:
+            _write_srt(out_mp3.with_suffix(".srt"), normalized, subtitles, pause)
         silence = tmp / "silence.wav"
         _run([
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
@@ -76,8 +108,8 @@ def assemble_chapter(
         lines = []
         for i, p in enumerate(normalized):
             if i > 0:
-                lines.append(f"file '{silence.as_posix()}'")
-            lines.append(f"file '{p.as_posix()}'")
+                lines.append(f"file '{silence.resolve().as_posix()}'")
+            lines.append(f"file '{p.resolve().as_posix()}'")
         list_file.write_text("\n".join(lines), encoding="utf-8")
         joined = tmp / "joined.wav"
         _run([

@@ -16,9 +16,8 @@ def load_book(path: str | Path) -> Book:
         return read_epub(p)
     if suffix in {".txt", ".md"}:
         text = read_txt(p)
-        chapters = [
-            Chapter(i, title, body)
-            for i, (title, body) in enumerate(split_chapters(text))
-        ]
+        # 目录里的章节标题只有标题行没有正文，按空正文过滤避免与正文章节重复
+        parts = [(t, b) for t, b in split_chapters(text) if b.strip()]
+        chapters = [Chapter(i, t, b) for i, (t, b) in enumerate(parts)]
         return Book(str(p), p.stem, None, chapters)
     raise ValueError(f"不支持的格式：{suffix}（当前支持 EPUB / TXT / MD）")

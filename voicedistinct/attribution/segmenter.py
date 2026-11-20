@@ -1,11 +1,18 @@
 import re
 from dataclasses import dataclass
 
+from .anchors import _VERB_RE
+
 _QUOTE_PATTERNS = [
     re.compile(r"“[^”]*”", re.DOTALL),
     re.compile(r"「[^」]*」", re.DOTALL),
     re.compile(r"『[^』]*』", re.DOTALL),
 ]
+_QUOTE_CHARS = "“”「」『』"
+_SENTENCE_END = "。！？!?…"
+_ANY_QUOTE = re.compile("|".join(p.pattern for p in _QUOTE_PATTERNS))
+# 发声动词后只允许轻量补语（"喊了声"/"补充了一句"），排除"说起来比起"这类话语标记
+_TAG_BEFORE = re.compile(rf"(?:{_VERB_RE})(?:了)?(?:一?[句声])?[^。！？\n]{{0,2}}$")
 
 
 @dataclass
@@ -15,6 +22,29 @@ class RawUnit:
     raw: str
     start: int
     end: int
+
+
+def _is_dialogue(text: str, start: int, end: int, inner: str) -> bool:
+    # 叙述中嵌入的引用词（「女老师」这类）不是台词，只有独立成段、
+    # 带发声标记或含句末标点的引文才按对话处理
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", end)
+    if line_end == -1:
+        line_end = len(text)
+    before = text[line_start:start].strip()
+    after = text[end:line_end].strip()
+    line_clean = _ANY_QUOTE.sub("", text[line_start:line_end])
+    if not line_clean.strip(" \t，。、"):
+        return True
+    if before.endswith(("：", ":")):
+        return True
+    if any(c in _SENTENCE_END for c in inner):
+        return True
+    if _TAG_BEFORE.search(before):
+        return True
+    if re.search(rf"(?:{_VERB_RE})", after.lstrip("，,、")[:12]):
+        return True
+    return False
 
 
 def split_units(text: str) -> list[RawUnit]:
@@ -27,6 +57,8 @@ def split_units(text: str) -> list[RawUnit]:
     for start, end in spans:
         if any(not (end <= a or start >= b) for a, b in accepted):
             continue
+        if not _is_dialogue(text, start, end, text[start + 1 : end - 1]):
+            continue
         accepted.append((start, end))
     accepted.sort()
 
@@ -35,13 +67,14 @@ def split_units(text: str) -> list[RawUnit]:
     for start, end in accepted:
         if start > pos:
             gap = text[pos:start].strip()
+            gap = re.sub(f"[{_QUOTE_CHARS}]", "", gap).strip()
             if gap:
                 units.append(RawUnit("narration", gap, gap, pos, start))
         inner = text[start + 1 : end - 1].strip()
         units.append(RawUnit("dialogue", inner, text[start:end], start, end))
         pos = end
     if pos < len(text):
-        tail = text[pos:].strip()
+        tail = re.sub(f"[{_QUOTE_CHARS}]", "", text[pos:]).strip()
         if tail:
             units.append(RawUnit("narration", tail, tail, pos, len(text)))
     return units

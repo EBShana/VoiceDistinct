@@ -1,11 +1,14 @@
 from dataclasses import dataclass, field
 
+PRONOUNS = {"我", "他", "她", "它", "我们", "你们", "他们", "她们", "自己", "本人", "在下", "咱"}
+
 
 @dataclass
 class Chapter:
     index: int
     title: str
     text: str
+    docs: list[str] = field(default_factory=list)
 
 
 @dataclass

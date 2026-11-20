@@ -108,3 +108,16 @@ def test_no_client_fallback():
     dialogue = [s for s in segments if s.kind == "dialogue"]
     assert dialogue[0].speaker == "亚丝娜"
     assert all(s.speaker == "路人" and s.needs_review for s in dialogue[1:])
+
+
+def test_unverified_llm_judgment_needs_review():
+    # 无锚点可校验的 LLM 判定（置信度 0.75）必须进入复核队列
+    text = "“你拦不住我。”\n“……至少带上这个。”"
+    llm = FakeLLM([
+        {"i": 0, "speaker": "桐人", "instruct": "坚定"},
+        {"i": 1, "speaker": "亚丝娜", "instruct": "轻声"},
+    ])
+    segments = annotate_chapter(llm, text, CHARS)
+    dialogue = [s for s in segments if s.kind == "dialogue"]
+    assert all(s.source == "llm" and s.confidence == 0.75 for s in dialogue)
+    assert all(s.needs_review for s in dialogue)

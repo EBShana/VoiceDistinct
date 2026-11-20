@@ -69,3 +69,26 @@ def test_temp_cleaned_up(tmp_path):
     out_dir = tmp_path / "out"
     assemble_chapter([wav], out_dir / "a.mp3")
     assert list(out_dir.glob("vd_asm_*")) == []
+
+
+def test_srt_timeline_matches_segments_and_pauses(tmp_path):
+    wavs = [_wav(tmp_path / f"{i}.wav", seconds=0.3) for i in range(3)]
+    mp3 = tmp_path / "ch.mp3"
+    assemble_chapter(wavs, mp3, pause=0.2, subtitles=["甲。", "乙。", "丙。"])
+    srt = mp3.with_suffix(".srt").read_text(encoding="utf-8")
+    assert "00:00:00,000 --> 00:00:00,300\n甲。" in srt
+    assert "00:00:00,500 --> 00:00:00,800\n乙。" in srt
+    assert "00:00:01,000 --> 00:00:01,300\n丙。" in srt
+
+
+def test_srt_not_written_without_subtitles(tmp_path):
+    wav = _wav(tmp_path / "a.wav")
+    mp3 = tmp_path / "a.mp3"
+    assemble_chapter([wav], mp3)
+    assert not mp3.with_suffix(".srt").exists()
+
+
+def test_subtitle_count_mismatch_raises(tmp_path):
+    wav = _wav(tmp_path / "a.wav")
+    with pytest.raises(AssembleError):
+        assemble_chapter([wav], tmp_path / "a.mp3", subtitles=["甲。", "乙。"])

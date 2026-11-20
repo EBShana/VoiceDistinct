@@ -98,6 +98,16 @@ class Store:
         return row["id"] if row else None
 
     def save_characters(self, book_id: int, characters: list[Character]) -> None:
+        # 重新提取即整体替换：清除新角色表之外的旧角色，避免残留污染归属
+        names = [c.name for c in characters]
+        if names:
+            placeholders = ",".join("?" * len(names))
+            self._conn.execute(
+                f"DELETE FROM characters WHERE book_id=? AND name NOT IN ({placeholders})",
+                [book_id, *names],
+            )
+        else:
+            self._conn.execute("DELETE FROM characters WHERE book_id=?", (book_id,))
         for c in characters:
             self._conn.execute(
                 """INSERT INTO characters(book_id, name, aliases, gender, age,
@@ -166,6 +176,18 @@ class Store:
             d["needs_review"] = bool(d["needs_review"])
             result.append(d)
         return result
+
+    def fix_segment_speaker(
+        self, book_id: int, chapter_idx: int, idx: int, speaker: str
+    ) -> bool:
+        cur = self._conn.execute(
+            """UPDATE segments
+               SET speaker=?, confidence=1.0, source='manual', needs_review=0
+               WHERE book_id=? AND chapter_idx=? AND idx=?""",
+            (speaker, book_id, chapter_idx, idx),
+        )
+        self._conn.commit()
+        return cur.rowcount > 0
 
     def add_voice_asset(
         self,

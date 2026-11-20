@@ -50,6 +50,23 @@ def test_merge_skips_nameless_items():
     assert merge_roster([], [{"name": "  "}, {}], 0) == []
 
 
+def test_merge_rejects_pronoun_names_and_aliases():
+    assert merge_roster([], [{"name": "我"}], 0) == []
+    roster = merge_roster([], [{"name": "渡航", "aliases": ["作者", "我", "他"]}], 9)
+    assert roster[0].aliases == ["作者"]
+
+
+def test_build_roster_skips_afterword():
+    book = Book(
+        "p", "t", None,
+        [Chapter(0, "第一章", "文本一"), Chapter(1, "后记", "作者的话")],
+    )
+    fake = FakeClient([{"characters": [{"name": "桐人"}]}])
+    roster = build_roster(fake, book)
+    assert [c.name for c in roster] == ["桐人"]
+    assert len(fake.calls) == 1
+
+
 def test_build_roster_incremental_context():
     book = Book(
         "p", "t", None,

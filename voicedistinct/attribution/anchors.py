@@ -1,6 +1,6 @@
 import re
 
-from ..models import Character
+from ..models import PRONOUNS, Character
 
 _SPEECH_VERBS = sorted(
     [
@@ -14,7 +14,8 @@ _SPEECH_VERBS = sorted(
 )
 _VERB_RE = "|".join(re.escape(v) for v in _SPEECH_VERBS)
 _SENT_SPLIT = re.compile(r"[。！？!?\n]")
-_GAP = r"[^。！？；\n]{0,15}?"
+# 间隔排除"的"：「老师的回答」是名词短语而非发声标记，「不耐烦地说道」仍合法
+_GAP = r"[^。！？；\n的]{0,15}?"
 # 动词后可带轻量补语（"补充了一句："），但必须是句末标点收尾
 _TAIL = r"(?:了)?(?:一[句声])?[：:，,\s]{0,3}"
 
@@ -24,9 +25,10 @@ def build_name_map(characters: list[Character]) -> dict[str, str]:
     for c in characters:
         if c.role == "special":
             continue
-        name_map[c.name] = c.name
+        if c.name not in PRONOUNS:
+            name_map[c.name] = c.name
         for alias in c.aliases:
-            if alias:
+            if alias and alias not in PRONOUNS:
                 name_map[alias] = c.name
     return name_map
 

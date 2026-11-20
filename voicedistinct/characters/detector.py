@@ -2,7 +2,7 @@ import json
 from dataclasses import replace
 
 from ..llm import LLMClient
-from ..models import Book, Character
+from ..models import PRONOUNS, Book, Character
 
 CHARACTER_SYSTEM_PROMPT = """你是小说角色分析助手。阅读小说片段，提取其中开口说话或推动剧情的重要角色。
 只返回合法 JSON，格式：
@@ -13,7 +13,8 @@ CHARACTER_SYSTEM_PROMPT = """你是小说角色分析助手。阅读小说片段
 3. 旁白/叙述者不是角色，不要提取。
 4. speaking_style 尽量具体（如"自称本小姐、句尾带'呢'、傲娇语气"），供后续音色分配使用。
 5. 信息不足的字段留空字符串，不要猜测。
-6. name 不得是代词（他/她/它）；确实无法确定姓名时用身份描述（如"黑衣剑士"），并在后续章节发现真名时合并。"""
+6. name 不得是代词（他/她/它）；确实无法确定姓名时用身份描述（如"黑衣剑士"），并在后续章节发现真名时合并。
+7. 字符串值内部禁止使用英文双引号，引用词语一律用中文引号「」，保证 JSON 合法。"""
 
 _FIELDS = ("gender", "age", "personality", "speaking_style", "role")
 
@@ -32,12 +33,13 @@ def merge_roster(
     roster = [replace(c, aliases=list(c.aliases)) for c in existing]
     for item in incoming:
         name = (item.get("name") or "").strip()
-        if not name:
+        if not name or name in PRONOUNS:
             continue
         aliases = [
             a.strip()
             for a in (item.get("aliases") or [])
             if isinstance(a, str) and a.strip() and a.strip() != name
+            and a.strip() not in PRONOUNS
         ]
         match = _find(roster, name, aliases)
         if match is None:
@@ -85,6 +87,9 @@ def build_roster(
 ) -> list[Character]:
     roster: list[Character] = []
     for chapter in book.chapters:
+        # 后记是作者对读者说话，提取出的"作者/我"会污染正文第一人称锚点
+        if chapter.title.strip().startswith(("后记", "後記")):
+            continue
         sample = chapter.text[:chapter_budget]
         if not sample.strip():
             continue

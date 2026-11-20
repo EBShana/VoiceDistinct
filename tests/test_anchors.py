@@ -88,3 +88,20 @@ def test_strip_no_false_positive_on_non_speech_colon():
     assert strip_speech_tag("前方的道路：") == "前方的道路："
     assert strip_speech_tag("以下是通知：") == "以下是通知："
     assert strip_speech_tag("普通叙述。") == "普通叙述。"
+
+
+def test_name_map_excludes_pronouns():
+    chars = [Character(name="比企谷八幡", aliases=["八幡", "我"])]
+    nm = build_name_map(chars)
+    assert nm == {"比企谷八幡": "比企谷八幡", "八幡": "比企谷八幡"}
+
+
+def test_tag_after_ignores_name_as_object():
+    chars = [Character(name="平塚静", aliases=["平塚老师"], gender="女")]
+    nm = build_name_map(chars)
+    anchor = detect_anchor(
+        "", "面对平塚老师的回答，她抱以十分不满的视线。", nm, None, chars
+    )
+    assert anchor is None
+    anchor = detect_anchor("", "平塚静不耐烦地说道。", nm, None, chars)
+    assert anchor == ("平塚静", "tag_after")

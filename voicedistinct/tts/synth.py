@@ -7,11 +7,13 @@ from pathlib import Path
 
 from ..attribution.anchors import strip_speech_tag
 from .base import TTSBackend, VoiceSpec
+from .pronunciation import apply_pronunciation
 
 
 @dataclass
 class SynthOutcome:
     wav_paths: list[Path] = field(default_factory=list)
+    segments: list[dict] = field(default_factory=list)
     synthesized: int = 0
     cached: int = 0
     failed: list[tuple[int, str]] = field(default_factory=list)
@@ -45,6 +47,36 @@ def _normalize_text(text: str) -> str:
     return text
 
 
+def _expand_narration(segments: list[dict]) -> list[dict]:
+    # 归属完成后把多段旁白按段落拆开，段落间获得自然停顿
+    out = []
+    for seg in segments:
+        if seg["kind"] == "narration" and "\n" in seg["text"]:
+            for part in seg["text"].split("\n"):
+                if part.strip():
+                    out.append({**seg, "text": part.strip()})
+        else:
+            out.append(seg)
+    return [{**s, "index": i} for i, s in enumerate(out)]
+
+
+def prepare_segments(
+    segments: list[dict], pronunciation: dict[str, str] | None = None
+) -> list[tuple[dict, str]]:
+    """展开旁白段落、去提示语/读音替换/补句末标点，返回 (段, 合成文本) 有序列表。"""
+    out = []
+    for seg in _expand_narration(segments):
+        text = seg["text"]
+        if seg["kind"] == "narration":
+            text = strip_speech_tag(text)
+        text = apply_pronunciation(text, pronunciation or {})
+        text = _normalize_text(text)
+        if not text:
+            continue
+        out.append((seg, text))
+    return out
+
+
 def synth_chapter(
     backend: TTSBackend,
     segments: list[dict],
@@ -53,6 +85,7 @@ def synth_chapter(
     *,
     concurrency: int = 3,
     on_progress=None,
+    pronunciation: dict[str, str] | None = None,
 ) -> SynthOutcome:
     """按段合成，哈希缓存命中则跳过；失败段记录后继续，重跑即续传。"""
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -60,13 +93,7 @@ def synth_chapter(
     lock = threading.Lock()
 
     jobs = []
-    for seg in segments:
-        text = seg["text"]
-        if seg["kind"] == "narration":
-            text = strip_speech_tag(text)
-        text = _normalize_text(text)
-        if not text:
-            continue
+    for seg, text in prepare_segments(segments, pronunciation):
         voice = voices.get(seg["speaker"]) or VoiceSpec(seg["speaker"])
         key = cache_key(backend, {**seg, "text": text}, voice)
         jobs.append((seg, text, voice, cache_dir / f"{key}.wav"))
@@ -74,29 +101,30 @@ def synth_chapter(
     def run(job):
         seg, text, voice, wav_path = job
         if wav_path.exists() and wav_path.stat().st_size > 0:
-            return seg["index"], wav_path, True, ""
+            return seg, wav_path, True, ""
         try:
             data = backend.synthesize(text, voice, seg.get("instruct", ""))
             tmp = wav_path.with_suffix(f".{threading.get_ident()}.tmp")
             tmp.write_bytes(data)
             tmp.replace(wav_path)
-            return seg["index"], wav_path, False, ""
+            return seg, wav_path, False, ""
         except Exception as exc:
-            return seg["index"], wav_path, False, str(exc)
+            return seg, wav_path, False, str(exc)
 
     done = 0
     with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
-        for idx, wav_path, cached, error in pool.map(run, jobs):
+        for seg, wav_path, cached, error in pool.map(run, jobs):
             with lock:
                 done += 1
                 if error:
-                    outcome.failed.append((idx, error))
+                    outcome.failed.append((seg["index"], error))
                 else:
                     outcome.wav_paths.append(wav_path)
+                    outcome.segments.append(seg)
                     if cached:
                         outcome.cached += 1
                     else:
                         outcome.synthesized += 1
                 if on_progress:
-                    on_progress(done, len(jobs), idx, cached, error)
+                    on_progress(done, len(jobs), seg["index"], cached, error)
     return outcome

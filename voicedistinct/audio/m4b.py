@@ -1,0 +1,134 @@
+import json
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+from .assemble import AssembleError, _require_ffmpeg, _run
+
+
+def _probe_duration(path: Path) -> float:
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True,
+    )
+    return float(proc.stdout.strip()) if proc.stdout.strip() else 0.0
+
+
+def _meta_escape(value: str) -> str:
+    for ch in ("\\", "=", ";", "#", "\n"):
+        value = value.replace(ch, "\\" + ch)
+    return value
+
+
+def _parse_srt_time(t: str) -> int:
+    h, m, rest = t.split(":")
+    s, ms = rest.split(",")
+    return ((int(h) * 60 + int(m)) * 60 + int(s)) * 1000 + int(ms)
+
+
+def _fmt_srt_time(ms: int) -> str:
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def _merge_srt(sources: list[tuple[Path, int]], out: Path) -> bool:
+    """各章 SRT 按章节起点偏移合并为一条时间轴；无任何字幕时返回 False。"""
+    entries = []
+    for path, offset_ms in sources:
+        if not path.exists():
+            continue
+        for block in re.split(r"\n\s*\n", path.read_text(encoding="utf-8").strip()):
+            lines = block.strip().split("\n")
+            if len(lines) < 3 or " --> " not in lines[1]:
+                continue
+            start, end = lines[1].split(" --> ")
+            entries.append(
+                f"{len(entries) + 1}\n"
+                f"{_fmt_srt_time(_parse_srt_time(start) + offset_ms)} --> "
+                f"{_fmt_srt_time(_parse_srt_time(end) + offset_ms)}\n"
+                + "\n".join(lines[2:]) + "\n"
+            )
+    if not entries:
+        return False
+    out.write_text("\n".join(entries), encoding="utf-8")
+    return True
+
+
+def build_m4b(
+    chapters: list[tuple[Path, str]],
+    out_path: Path,
+    *,
+    title: str,
+    artist: str = "",
+    bitrate: str = "64k",
+    subtitles: list[Path] | None = None,
+) -> float:
+    """章节 MP3 → AAC/M4B，写入 QuickTime 章节轨，返回总时长（秒）。
+
+    subtitles 与 chapters 一一对应（各章 SRT 路径），存在则合并偏移后
+    内封为 mov_text 文本轨；缺失的章跳过。
+    """
+    _require_ffmpeg()
+    if not chapters:
+        raise AssembleError("没有可合并的章节音频")
+    if subtitles is not None and len(subtitles) != len(chapters):
+        raise AssembleError("字幕文件数与章节数不一致")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix="vd_m4b_", dir=out_path.parent))
+    try:
+        list_file = tmp / "concat.txt"
+        list_file.write_text(
+            "\n".join(f"file '{p.resolve().as_posix()}'" for p, _ in chapters),
+            encoding="utf-8",
+        )
+        meta = [";FFMETADATA1", f"title={_meta_escape(title)}"]
+        if artist:
+            meta.append(f"artist={_meta_escape(artist)}")
+        pos_ms = 0
+        starts = []
+        for p, ch_title in chapters:
+            dur_ms = round(_probe_duration(p) * 1000)
+            starts.append(pos_ms)
+            meta += [
+                "[CHAPTER]", "TIMEBASE=1/1000",
+                f"START={pos_ms}", f"END={pos_ms + dur_ms}",
+                f"title={_meta_escape(ch_title)}",
+            ]
+            pos_ms += dur_ms
+        meta_file = tmp / "metadata.txt"
+        meta_file.write_text("\n".join(meta), encoding="utf-8")
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "concat", "-safe", "0", "-i", str(list_file),
+            "-i", str(meta_file),
+        ]
+        has_subs = False
+        if subtitles is not None:
+            merged = tmp / "subtitles.srt"
+            has_subs = _merge_srt(list(zip(subtitles, starts)), merged)
+            if has_subs:
+                cmd += ["-i", str(merged)]
+        cmd += ["-map", "0:a", "-map_metadata", "1", "-map_chapters", "1"]
+        if has_subs:
+            cmd += ["-map", "2:s", "-c:s", "mov_text"]
+        cmd += [
+            "-c:a", "aac", "-b:a", bitrate, "-ar", "44100", "-ac", "1",
+            "-movflags", "+faststart", str(out_path),
+        ]
+        _run(cmd)
+        return _probe_duration(out_path)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def probe_chapters(path: Path) -> list[dict]:
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_chapters", "-of", "json", str(path)],
+        capture_output=True, text=True,
+    )
+    return json.loads(proc.stdout).get("chapters", [])

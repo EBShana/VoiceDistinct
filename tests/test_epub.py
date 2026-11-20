@@ -14,10 +14,16 @@ def sample_epub(tmp_path):
     c1 = epub.EpubHtml(title="第一章", file_name="c1.xhtml", lang="zh")
     c1.content = (
         "<html><body><h1>第一章 起点</h1>"
-        "<p>“你好。”</p><p>他说。</p></body></html>"
+        "<p>“你好。”</p><p>他说。</p>"
+        "<p>这是一段足够长的正文，用来满足最小章节字数过滤的要求，避免被当作前置页或者目录碎片丢弃掉。</p>"
+        "</body></html>"
     )
     c2 = epub.EpubHtml(title="第二章", file_name="c2.xhtml", lang="zh")
-    c2.content = "<html><body><h1>第二章 离别</h1><p>再见。</p></body></html>"
+    c2.content = (
+        "<html><body><h1>第二章 离别</h1><p>再见。</p>"
+        "<p>这也是一段足够长的正文，用来满足最小章节字数过滤的要求，避免被当作前置页或者目录碎片丢弃掉。</p>"
+        "</body></html>"
+    )
     book.add_item(c1)
     book.add_item(c2)
     book.toc = (
@@ -49,8 +55,8 @@ def test_epub_multi_chapter_document(tmp_path):
     doc = epub.EpubHtml(title="合集", file_name="all.xhtml", lang="zh")
     doc.content = (
         "<html><body>"
-        "<p>第一章 甲</p><p>正文一。</p>"
-        "<p>第二章 乙</p><p>正文二。</p>"
+        "<p>第一章 甲</p><p>正文一。这是一段足够长的正文，专门用来满足最小章节字数过滤的要求，避免被当作前置页或者目录碎片丢弃掉。</p>"
+        "<p>第二章 乙</p><p>正文二。这也是一段足够长的正文，专门用来满足最小章节字数过滤的要求，避免被当作前置页或者目录碎片丢弃掉。</p>"
         "</body></html>"
     )
     book.add_item(doc)
@@ -68,6 +74,41 @@ def test_unsupported_format(tmp_path):
     p.write_bytes(b"%PDF-1.4")
     with pytest.raises(ValueError):
         load_book(p)
+
+
+def test_epub_front_matter_and_insert_pages(tmp_path):
+    book = epub.EpubBook()
+    book.set_identifier("test-003")
+    book.set_title("插页测试")
+    book.set_language("zh")
+    toc = epub.EpubHtml(title="目录", file_name="toc.xhtml", lang="zh")
+    toc.content = (
+        "<html><body><h1>目录</h1>"
+        "<p>①第一章标题</p><p>②第二章标题</p></body></html>"
+    )
+    info = epub.EpubHtml(title="制作信息", file_name="info.xhtml", lang="zh")
+    info.content = "<html><body><h1>制作信息</h1><p>录入：某某</p></body></html>"
+    tiny = epub.EpubHtml(title="扉页", file_name="tiny.xhtml", lang="zh")
+    tiny.content = "<html><body><p>书名</p></body></html>"
+    doc = epub.EpubHtml(title="正文", file_name="ch.xhtml", lang="zh")
+    doc.content = (
+        "<html><body>"
+        "<p>出路指导调查</p><p>姓名 比企谷八幡。请写出你的信念。信念也好原则也好，都要保密。</p>"
+        "<h1>②不管何时雪之下雪乃都会贯彻始终</h1>"
+        "<p>这是本章的正文，长度足够，不会被最小字数过滤丢弃，用来验证拆章结果。</p>"
+        "</body></html>"
+    )
+    for item in (toc, info, tiny, doc):
+        book.add_item(item)
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = ["nav", toc, info, tiny, doc]
+    path = tmp_path / "inserts.epub"
+    epub.write_epub(str(path), book)
+    parsed = load_book(path)
+    assert [c.title for c in parsed.chapters] == ["②不管何时雪之下雪乃都会贯彻始终"]
+    text = parsed.chapters[0].text
+    assert text.index("出路指导调查") < text.index("这是本章的正文")
 
 
 def test_missing_file(tmp_path):

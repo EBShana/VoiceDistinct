@@ -10,6 +10,10 @@ class LLMError(RuntimeError):
     pass
 
 
+# MiMo 等服务商把风控拒绝当正常 200 内容返回，需识别后走重试
+_REJECTION_RE = re.compile(r"request was rejected.*high risk", re.IGNORECASE | re.DOTALL)
+
+
 @dataclass
 class LLMResult:
     content: str
@@ -48,11 +52,13 @@ class LLMClient:
         timeout: float = 120.0,
         request_deadline: float = 180.0,
         max_retries: int = 3,
+        thinking: str = "",
         transport: httpx.BaseTransport | None = None,
     ):
         self.model = model
         self.max_retries = max_retries
         self.request_deadline = request_deadline
+        self.thinking = thinking
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
         self._http = httpx.Client(
@@ -73,6 +79,9 @@ class LLMClient:
             ],
             "temperature": temperature,
         }
+        # MiMo v2.6 默认开启思考，复杂归属任务会陷入长思考循环导致挂起
+        if self.thinking:
+            payload["thinking"] = {"type": self.thinking}
         last_err: Exception | None = None
         for attempt in range(self.max_retries):
             try:
@@ -95,6 +104,8 @@ class LLMClient:
                         chunks.append(chunk)
                     data = json.loads(b"".join(chunks))
                 content = data["choices"][0]["message"]["content"]
+                if _REJECTION_RE.search(content):
+                    raise LLMError(f"LLM 风控拒绝：{content[:100]}")
                 usage = data.get("usage") or {}
                 result = LLMResult(
                     content,
@@ -113,7 +124,14 @@ class LLMClient:
         raise LLMError(f"LLM 请求失败（重试 {self.max_retries} 次）：{last_err}")
 
     def chat_json(self, system: str, user: str, *, temperature: float = 0.0):
-        return extract_json(self.chat(system, user, temperature=temperature).content)
+        # 模型偶发输出非法 JSON（如值内未转义引号），重试一次通常即可恢复
+        last_err: LLMError | None = None
+        for _ in range(2):
+            try:
+                return extract_json(self.chat(system, user, temperature=temperature).content)
+            except LLMError as exc:
+                last_err = exc
+        raise last_err
 
     def close(self) -> None:
         self._http.close()

@@ -1,0 +1,255 @@
+import posixpath
+import zipfile
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+from lxml import etree
+
+from ..tts.synth import prepare_segments
+from .epub3 import _clock, parse_srt
+
+_XHTML = "http://www.w3.org/1999/xhtml"
+_OPF = "http://www.idpf.org/2007/opf"
+_SMIL_NS = "http://www.w3.org/ns/SMIL"
+_EPUB_NS = "http://www.idpf.org/2007/ops"
+_BLOCK = {
+    "p", "div", "h1", "h2", "h3", "h4", "h5", "h6",
+    "li", "blockquote", "section", "article", "pre", "td", "figcaption",
+}
+_SKIP = {"script", "style", "head", "noscript"}
+_QUOTES = "“”「」『』"
+_INVISIBLE = "".join(chr(c) for c in (0x200B, 0x200C, 0x200D, 0xFEFF, 0x00AD))
+_ACTIVE_CSS = ".mo-active { background-color: #ffeb99; }"
+# 容忍未定义实体（&nbsp; 等）与不规范标记，避免整本 EPUB 因个别文档解析失败
+_PARSER = etree.XMLParser(recover=True, resolve_entities=True, load_dtd=False, no_network=True)
+
+
+@dataclass
+class AugChapter:
+    title: str
+    mp3: Path
+    srt: Path
+    docs: list[str]
+    segments: list[dict]
+
+
+def _norm(s: str) -> str:
+    for ch in _INVISIBLE + _QUOTES:
+        s = s.replace(ch, "")
+    return "".join(s.split())
+
+
+def _local(el) -> str:
+    return etree.QName(el).localname if isinstance(el.tag, str) else ""
+
+
+def _leaf_entries(root):
+    """按 cleaner.html_to_text 的遍历规则取不相交文本单元 (元素, 文本)。"""
+    entries = []
+
+    def direct_text(node):
+        parts = [node.text or ""]
+        for child in node:
+            parts.append(child.tail or "")
+        return "".join(parts)
+
+    def walk(node):
+        dt = _norm(direct_text(node))
+        if dt:
+            entries.append((node, dt))
+        for child in node:
+            ln = _local(child)
+            if not ln or ln in _SKIP:
+                continue
+            if ln in _BLOCK and any(
+                _local(d) in _BLOCK for d in child.iter() if d is not child
+            ):
+                walk(child)
+            else:
+                text = _norm("".join(child.itertext()))
+                if text:
+                    entries.append((child, text))
+
+    body = root.find(f"{{{_XHTML}}}body")
+    walk(body if body is not None else root)
+    return entries
+
+
+def _ensure_id(el, n: int) -> str:
+    existing = el.get("id")
+    if existing:
+        return existing
+    new = f"vd-s{n}"
+    el.set("id", new)
+    return new
+
+
+def _opf_path(zin: zipfile.ZipFile) -> str:
+    container = etree.fromstring(zin.read("META-INF/container.xml"), _PARSER)
+    for rf in container.iter():
+        if _local(rf) == "rootfile":
+            return rf.get("full-path")
+    raise ValueError("EPUB 缺少 container.xml rootfile")
+
+
+def _resolve(opf_dir: str, href: str) -> str:
+    return posixpath.normpath(posixpath.join(opf_dir, href))
+
+
+def augment_epub3(
+    original: Path,
+    chapters: list[AugChapter],
+    out_path: Path,
+    *,
+    pronunciation: dict[str, str] | None = None,
+) -> dict:
+    """在原 EPUB 上注入音频+SMIL，保留封面/插图/样式。返回统计信息。"""
+    if not chapters:
+        raise ValueError("没有可注入的章节")
+    zin = zipfile.ZipFile(original)
+    opf_zip_path = _opf_path(zin)
+    opf_dir = posixpath.dirname(opf_zip_path)
+    opf = etree.fromstring(zin.read(opf_zip_path), _PARSER)
+    manifest = opf.find(f"{{{_OPF}}}manifest")
+    metadata = opf.find(f"{{{_OPF}}}metadata")
+    items_by_zip = {}
+    for item in manifest:
+        if _local(item) == "item" and item.get("href"):
+            items_by_zip[_resolve(opf_dir, item.get("href"))] = item
+
+    modified: dict[str, bytes] = {}
+    new_files: dict[str, bytes] = {}
+    doc_trees: dict[str, etree._Element] = {}
+    total_ms = 0
+    matched = unmatched = 0
+    id_counter = 0
+
+    for ci, ch in enumerate(chapters):
+        n = f"{ci + 1:03d}"
+        srts = parse_srt(ch.srt)
+        prepared = [seg for seg, _ in prepare_segments(ch.segments, pronunciation)]
+        if len(prepared) != len(srts):
+            raise ValueError(
+                f"「{ch.title}」字幕条数({len(srts)})与段数({len(prepared)})不一致，请重跑 synth"
+            )
+        entries = []
+        stream_parts = []
+        pos = 0
+        for doc in ch.docs:
+            if doc not in doc_trees:
+                doc_trees[doc] = etree.fromstring(zin.read(doc), _PARSER)
+            for el, text in _leaf_entries(doc_trees[doc]):
+                entries.append((el, doc, pos, pos + len(text)))
+                stream_parts.append(text)
+                pos += len(text)
+        stream = "".join(stream_parts)
+        pos = 0
+
+        audio_zip = posixpath.join(opf_dir, "vd-audio", f"ch{n}.mp3")
+        smil_zip = posixpath.join(opf_dir, "vd-overlays", f"ch{n}.smil")
+        smil_dir = posixpath.dirname(smil_zip)
+        new_files[audio_zip] = ch.mp3.read_bytes()
+
+        pars = []
+        heading = next(
+            (el for el, _, _, _ in entries if _local(el) in ("h1", "h2", "h3")),
+            entries[0][0] if entries else None,
+        )
+        for seg, srt in zip(prepared, srts):
+            if seg is prepared[0] and seg["text"].strip() == ch.title.strip() and heading is not None:
+                targets = [heading]
+            else:
+                needle = _norm(seg["text"])
+                idx = stream.find(needle, pos) if needle else -1
+                if idx < 0:
+                    unmatched += 1
+                    continue
+                end = idx + len(needle)
+                targets = [el for el, _, s, e in entries if s < end and e > idx]
+                pos = end
+            for el in targets:
+                id_counter += 1
+                frag = _ensure_id(el, id_counter)
+                doc = next(d for e, d, _, _ in entries if e is el)
+                href = posixpath.relpath(doc, smil_dir)
+                pars.append(
+                    f'<par id="p{len(pars)}">\n'
+                    f'<text src="{href}#{frag}"/>\n'
+                    f'<audio src="{posixpath.relpath(audio_zip, smil_dir)}" '
+                    f'clipBegin="{_clock(srt.start_ms)}" clipEnd="{_clock(srt.end_ms)}"/>\n'
+                    f"</par>"
+                )
+                matched += 1
+        if not pars:
+            raise ValueError(f"「{ch.title}」没有任何段能对齐到原文")
+        first_doc = ch.docs[0]
+        body = doc_trees[first_doc].find(f"{{{_XHTML}}}body")
+        id_counter += 1
+        body_id = _ensure_id(body if body is not None else doc_trees[first_doc], id_counter)
+        smil = (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            f'<smil xmlns="{_SMIL_NS}" version="3.0" xmlns:epub="{_EPUB_NS}">\n'
+            f'<body><seq id="seq{n}" epub:textref="{posixpath.relpath(first_doc, smil_dir)}#{body_id}">\n'
+            + "\n".join(pars)
+            + "\n</seq></body>\n</smil>\n"
+        )
+        new_files[smil_zip] = smil.encode("utf-8")
+
+        audio_item = etree.SubElement(manifest, f"{{{_OPF}}}item")
+        audio_item.set("id", f"vd-audio-{n}")
+        audio_item.set("href", posixpath.relpath(audio_zip, opf_dir))
+        audio_item.set("media-type", "audio/mpeg")
+        smil_item = etree.SubElement(manifest, f"{{{_OPF}}}item")
+        smil_item.set("id", f"vd-smil-{n}")
+        smil_item.set("href", posixpath.relpath(smil_zip, opf_dir))
+        smil_item.set("media-type", "application/smil+xml")
+        for doc in ch.docs:
+            item = items_by_zip.get(doc)
+            if item is not None:
+                item.set("media-overlay", f"vd-smil-{n}")
+        dur = srts[-1].end_ms
+        total_ms += dur
+        meta = etree.SubElement(metadata, f"{{{_OPF}}}meta")
+        meta.set("property", "media:duration")
+        meta.set("refines", f"#vd-smil-{n}")
+        meta.text = _clock(dur)
+
+    for meta in list(metadata):
+        if _local(meta) == "meta" and meta.get("property") in (
+            "media:duration", "media:active-class"
+        ) and not meta.get("refines"):
+            metadata.remove(meta)
+    total_meta = etree.SubElement(metadata, f"{{{_OPF}}}meta")
+    total_meta.set("property", "media:duration")
+    total_meta.text = _clock(total_ms)
+    active_meta = etree.SubElement(metadata, f"{{{_OPF}}}meta")
+    active_meta.set("property", "media:active-class")
+    active_meta.text = "mo-active"
+    for meta in metadata:
+        if _local(meta) == "meta" and meta.get("property") == "dcterms:modified":
+            meta.text = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    for doc, tree in doc_trees.items():
+        head = tree.find(f"{{{_XHTML}}}head")
+        if head is not None:
+            style = etree.SubElement(head, f"{{{_XHTML}}}style")
+            style.set("type", "text/css")
+            style.text = _ACTIVE_CSS
+        modified[doc] = etree.tostring(tree, xml_declaration=True, encoding="utf-8")
+    modified[opf_zip_path] = etree.tostring(opf, xml_declaration=True, encoding="utf-8")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(out_path, "w") as zout:
+        zout.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        for info in zin.infolist():
+            if info.filename == "mimetype":
+                continue
+            data = modified.get(info.filename)
+            if data is None:
+                data = zin.read(info.filename)
+            zout.writestr(info, data, compress_type=info.compress_type)
+        for name, data in new_files.items():
+            zout.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
+    zin.close()
+    return {"matched": matched, "unmatched": unmatched, "chapters": len(chapters)}

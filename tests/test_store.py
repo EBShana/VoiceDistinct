@@ -42,6 +42,15 @@ def test_character_upsert_keeps_voice(store):
     assert char["voice_asset_id"] == aid
 
 
+def test_save_characters_replaces_stale_rows(store):
+    bid = store.add_book(Book("/x", "t", None, []))
+    store.save_characters(bid, [Character(name="A"), Character(name="B")])
+    store.save_characters(bid, [Character(name="A"), Character(name="C")])
+    assert {c["name"] for c in store.list_characters(bid)} == {"A", "C"}
+    store.save_characters(bid, [])
+    assert store.list_characters(bid) == []
+
+
 def test_segments_save_replace_list(store):
     bid = store.add_book(Book("/x", "t", None, [Chapter(0, "第一章", "正文")]))
     segs = [
@@ -57,6 +66,22 @@ def test_segments_save_replace_list(store):
     assert len(store.list_segments(bid, 0)) == 1
     assert store.list_segments(bid) == store.list_segments(bid, 0)
     assert store.list_segments(bid, 5) == []
+
+
+def test_fix_segment_speaker(store):
+    bid = store.add_book(Book("/x", "t", None, [Chapter(0, "第一章", "正文")]))
+    store.save_segments(bid, 0, [
+        Segment(0, "dialogue", "你拦不住我。", "桐人", 0.75, "llm", "坚定", True),
+    ])
+    assert store.fix_segment_speaker(bid, 0, 0, "亚丝娜")
+    row = store.list_segments(bid, 0)[0]
+    assert row["speaker"] == "亚丝娜"
+    assert row["source"] == "manual"
+    assert row["confidence"] == 1.0
+    assert row["needs_review"] is False
+    assert row["instruct"] == "坚定"
+    assert not store.fix_segment_speaker(bid, 0, 9, "亚丝娜")
+    assert not store.fix_segment_speaker(bid, 5, 0, "亚丝娜")
 
 
 def test_voice_asset_upsert(store):

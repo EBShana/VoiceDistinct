@@ -70,6 +70,61 @@ def test_retry_exhausted(monkeypatch):
         client.chat("s", "u")
 
 
+def test_risk_rejection_retried(monkeypatch):
+    monkeypatch.setattr("voicedistinct.llm.client.time.sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _ok("The request was rejected because it was considered high risk")
+        return _ok('{"characters": []}')
+
+    client = _client(handler, max_retries=3)
+    assert client.chat_json("s", "u") == {"characters": []}
+    assert calls["n"] == 2
+
+
+def test_thinking_param_sent_when_configured():
+    seen = {}
+
+    def handler(request):
+        seen["body"] = json.loads(request.content)
+        return _ok("ok")
+
+    client = LLMClient(
+        "https://api.test/v1", "sk-x", "model-x",
+        thinking="disabled", transport=httpx.MockTransport(handler),
+    )
+    client.chat("s", "u")
+    assert seen["body"]["thinking"] == {"type": "disabled"}
+
+
+def test_thinking_param_omitted_by_default():
+    seen = {}
+
+    def handler(request):
+        seen["body"] = json.loads(request.content)
+        return _ok("ok")
+
+    _client(handler).chat("s", "u")
+    assert "thinking" not in seen["body"]
+
+
+def test_chat_json_retries_malformed_output():
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _ok('{"characters":[{"name":"A","style":"句尾常用"吧""呢"}]}')
+        return _ok('{"characters": []}')
+
+    client = _client(handler)
+    assert client.chat_json("s", "u") == {"characters": []}
+    assert calls["n"] == 2
+
+
 def test_chat_json_fenced():
     def handler(request):
         return _ok('```json\n{"characters": []}\n```')

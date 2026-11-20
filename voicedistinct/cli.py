@@ -49,7 +49,10 @@ def _cmd_characters(args) -> int:
     book = load_book(args.path)
     store = _open_store(settings)
     book_id = store.add_book(book)
-    client = LLMClient(settings.llm_base_url, settings.llm_api_key, settings.llm_model)
+    client = LLMClient(
+        settings.llm_base_url, settings.llm_api_key, settings.llm_model,
+        thinking=settings.llm_thinking,
+    )
     try:
         roster = build_roster(client, book, chapter_budget=args.budget)
     finally:
@@ -98,7 +101,10 @@ def _cmd_annotate(args) -> int:
         if not chapters:
             raise SystemExit(f"章节不存在：第{args.chapter}章（共{len(book.chapters)}章）")
 
-    client = LLMClient(settings.llm_base_url, settings.llm_api_key, settings.llm_model)
+    client = LLMClient(
+        settings.llm_base_url, settings.llm_api_key, settings.llm_model,
+        thinking=settings.llm_thinking,
+    )
     all_segments = []
     try:
         for ch in chapters:
@@ -145,6 +151,7 @@ def _cmd_synth(args) -> int:
 
     from .audio import assemble_chapter
     from .tts import build_backend, resolve_voices, synth_chapter
+    from .tts.pronunciation import load_pronunciation
 
     settings = Settings.from_env()
     book = load_book(args.path)
@@ -176,6 +183,7 @@ def _cmd_synth(args) -> int:
         r'[\\/:*?"<>|]', "_", book.title
     )
     cache_dir = settings.data_dir / "cache" / backend.name
+    pronunciation = load_pronunciation()
     concurrency = args.concurrency or settings.tts_concurrency
     total_duration = 0.0
     total_synth = total_cached = 0
@@ -185,6 +193,12 @@ def _cmd_synth(args) -> int:
             segments = store.list_segments(book_id, ch.index)
             if not segments:
                 raise SystemExit(f"第{ch.index + 1}章未标注（先运行 annotate 命令）")
+            # 章首播报标题，让听众知道进入了新章节
+            segments = [
+                {"index": -1, "kind": "narration", "text": ch.title,
+                 "speaker": "旁白", "instruct": ""},
+                *segments,
+            ]
 
             def progress(done, total, idx, cached, error, _ch=ch):
                 if error:
@@ -195,6 +209,7 @@ def _cmd_synth(args) -> int:
             outcome = synth_chapter(
                 backend, segments, voices, cache_dir,
                 concurrency=concurrency, on_progress=progress,
+                pronunciation=pronunciation,
             )
             total_synth += outcome.synthesized
             total_cached += outcome.cached
@@ -203,7 +218,13 @@ def _cmd_synth(args) -> int:
                 return 1
             safe_title = re.sub(r'[\\/:*?"<>|]', "_", ch.title)
             mp3 = out_dir / f"{ch.index + 1:02d}_{safe_title}.mp3"
-            duration = assemble_chapter(outcome.wav_paths, mp3, pause=args.pause)
+            subtitles = [
+                f"{s['speaker']}：{s['text']}" if s["kind"] == "dialogue" else s["text"]
+                for s in outcome.segments
+            ]
+            duration = assemble_chapter(
+                outcome.wav_paths, mp3, pause=args.pause, subtitles=subtitles
+            )
             total_duration += duration
             print(f"[{ch.index + 1:02d}] {ch.title} → {mp3}（{duration:.1f}s）")
     finally:
@@ -307,6 +328,58 @@ def _cmd_evaluate(args) -> int:
     return 0
 
 
+def _cmd_review(args) -> int:
+    settings = Settings.from_env()
+    store = _open_store(settings)
+    book_id = store.get_book_id(str(Path(args.path).resolve()))
+    if book_id is None:
+        raise SystemExit(f"书籍未导入：{args.path}（先运行 characters 命令）")
+    segments = store.list_segments(book_id)
+    store.close()
+    pending = [
+        s for s in segments
+        if s["kind"] == "dialogue" and s["needs_review"]
+        and (args.chapter is None or s["chapter_idx"] == args.chapter - 1)
+    ]
+    if not pending:
+        print("没有待复核的对话段")
+        return 0
+    print(f"待复核 {len(pending)} 句：")
+    for s in pending:
+        print(
+            f"  [第{s['chapter_idx'] + 1}章 段{s['index']}] "
+            f"{s['speaker']}（{s['source']} {s['confidence']:.2f}）：{s['text']}"
+        )
+    print(f"修正：voicedistinct fix {args.path} <章> <段> <角色>")
+    return 0
+
+
+def _cmd_fix(args) -> int:
+    settings = Settings.from_env()
+    store = _open_store(settings)
+    book_id = store.get_book_id(str(Path(args.path).resolve()))
+    if book_id is None:
+        raise SystemExit(f"书籍未导入：{args.path}（先运行 characters 命令）")
+    characters = store.list_characters(book_id)
+    target = next(
+        (c for c in characters
+         if c["name"] == args.speaker or args.speaker in c["aliases"]),
+        None,
+    )
+    if target is None:
+        names = "、".join(c["name"] for c in characters)
+        raise SystemExit(f"角色不存在：{args.speaker}（可用：{names}）")
+    ok = store.fix_segment_speaker(book_id, args.chapter - 1, args.index, target["name"])
+    store.close()
+    if not ok:
+        raise SystemExit(f"段不存在：第{args.chapter}章 段{args.index}（用 review 命令查看段号）")
+    print(
+        f"已修正：第{args.chapter}章 段{args.index} → {target['name']}"
+        "（重跑 synth 仅重新合成受影响段）"
+    )
+    return 0
+
+
 def _cmd_voices(args) -> int:
     settings = Settings.from_env()
     store = _open_store(settings)
@@ -350,6 +423,106 @@ def _cmd_voices(args) -> int:
     return 0
 
 
+def _cmd_m4b(args) -> int:
+    import re
+
+    from .audio.m4b import build_m4b
+
+    settings = Settings.from_env()
+    book = load_book(args.path)
+
+    def safe(s: str) -> str:
+        return re.sub(r'[\\/:*?"<>|]', "_", s)
+
+    audio_dir = Path(args.audio_dir) if args.audio_dir else (
+        settings.data_dir / "audiobooks" / safe(book.title)
+    )
+    chapters = []
+    missing = []
+    for ch in book.chapters:
+        mp3 = audio_dir / f"{ch.index + 1:02d}_{safe(ch.title)}.mp3"
+        if mp3.exists():
+            chapters.append((mp3, ch.title))
+        else:
+            missing.append(str(ch.index + 1))
+    if not chapters:
+        raise SystemExit(f"{audio_dir} 下没有章节 MP3（先运行 synth 命令）")
+    if missing:
+        print(f"⚠ 第 {'、'.join(missing)} 章尚未合成，M4B 只包含已有章节")
+    out = Path(args.out) if args.out else audio_dir / f"{safe(book.title)}.m4b"
+    duration = build_m4b(
+        chapters, out, title=book.title, artist=book.author or "", bitrate=args.bitrate,
+        subtitles=[mp3.with_suffix(".srt") for mp3, _ in chapters],
+    )
+    print(f"已生成：{out}（{len(chapters)} 章 · {duration / 60:.1f} 分钟）")
+    return 0
+
+
+def _cmd_epub(args) -> int:
+    import re
+
+    from .publish.epub3 import ChapterSource, build_epub3
+    from .publish.overlay import AugChapter, augment_epub3
+    from .tts.pronunciation import load_pronunciation
+
+    settings = Settings.from_env()
+    book = load_book(args.path)
+
+    def safe(s: str) -> str:
+        return re.sub(r'[\\/:*?"<>|]', "_", s)
+
+    audio_dir = Path(args.audio_dir) if args.audio_dir else (
+        settings.data_dir / "audiobooks" / safe(book.title)
+    )
+    is_epub = Path(book.source_path).suffix.lower() == ".epub"
+    store = _open_store(settings) if is_epub else None
+    book_id = store.get_book_id(str(Path(args.path).resolve())) if store else None
+    chapters = []
+    missing = []
+    try:
+        for ch in book.chapters:
+            mp3 = audio_dir / f"{ch.index + 1:02d}_{safe(ch.title)}.mp3"
+            srt = mp3.with_suffix(".srt")
+            if not (mp3.exists() and srt.exists()):
+                missing.append(str(ch.index + 1))
+                continue
+            if is_epub and ch.docs and book_id is not None:
+                segs = store.list_segments(book_id, ch.index)
+                if not segs:
+                    missing.append(str(ch.index + 1))
+                    continue
+                segs = [
+                    {"index": -1, "kind": "narration", "text": ch.title,
+                     "speaker": "旁白", "instruct": ""},
+                    *segs,
+                ]
+                chapters.append(AugChapter(ch.title, mp3, srt, ch.docs, segs))
+            else:
+                chapters.append(ChapterSource(ch.title, mp3, srt))
+    finally:
+        if store:
+            store.close()
+    if not chapters:
+        raise SystemExit(f"{audio_dir} 下没有章节 MP3+SRT（先运行 synth 命令）")
+    if missing:
+        print(f"⚠ 第 {'、'.join(missing)} 章尚未合成，EPUB 只包含已有章节")
+    out = Path(args.out) if args.out else audio_dir / f"{safe(book.title)}.epub"
+    if chapters and isinstance(chapters[0], AugChapter):
+        stats = augment_epub3(
+            Path(book.source_path), chapters, out, pronunciation=load_pronunciation()
+        )
+        print(
+            f"已生成：{out}（{stats['chapters']} 章 · 保留原封面插图 · "
+            f"对齐 {stats['matched']} 段"
+            + (f"，未对齐 {stats['unmatched']} 段" if stats["unmatched"] else "")
+            + "）"
+        )
+    else:
+        build_epub3(chapters, out, title=book.title, author=book.author or "")
+        print(f"已生成：{out}（{len(chapters)} 章 · EPUB3 Media Overlays）")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="voicedistinct", description="轻小说多角色有声书生成器"
@@ -377,6 +550,17 @@ def main(argv: list[str] | None = None) -> int:
     p_synth.add_argument("--concurrency", type=int, help="并发请求数（默认 TTS_CONCURRENCY）")
     p_synth.add_argument("--pause", type=float, default=0.35, help="段间停顿秒数")
 
+    p_m4b = sub.add_parser("m4b", help="合并已合成章节为带章节轨的 M4B 有声书")
+    p_m4b.add_argument("path", help="EPUB / TXT / MD 文件路径")
+    p_m4b.add_argument("--out", metavar="FILE", help="输出 M4B 路径（默认音频目录下 <书名>.m4b）")
+    p_m4b.add_argument("--audio-dir", metavar="DIR", help="章节 MP3 所在目录（默认同 synth 输出）")
+    p_m4b.add_argument("--bitrate", default="64k", help="AAC 码率（默认 64k）")
+
+    p_epub = sub.add_parser("epub", help="打包 EPUB3 Media Overlays（文字高亮跟读）")
+    p_epub.add_argument("path", help="EPUB / TXT / MD 文件路径")
+    p_epub.add_argument("--out", metavar="FILE", help="输出 EPUB 路径（默认音频目录下 <书名>.epub）")
+    p_epub.add_argument("--audio-dir", metavar="DIR", help="章节 MP3+SRT 所在目录（默认同 synth 输出）")
+
     p_run = sub.add_parser("run", help="端到端：角色识别 → 归属标注 → 合成拼接")
     p_run.add_argument("path", help="EPUB / TXT / MD 文件路径")
     p_run.add_argument("--budget", type=int, default=4000, help="角色识别每章采样字数上限")
@@ -389,6 +573,16 @@ def main(argv: list[str] | None = None) -> int:
     p_eval.add_argument("path", help="EPUB / TXT / MD 文件路径")
     p_eval.add_argument("--gold", required=True, metavar="FILE", help="金标 JSON 文件")
     p_eval.add_argument("--json", metavar="OUT", help="将评测报告写入 JSON 文件")
+
+    p_review = sub.add_parser("review", help="列出待复核的对话段")
+    p_review.add_argument("path", help="EPUB / TXT / MD 文件路径")
+    p_review.add_argument("--chapter", type=int, metavar="N", help="只看第 N 章（1 起）")
+
+    p_fix = sub.add_parser("fix", help="人工修正某段说话人")
+    p_fix.add_argument("path", help="EPUB / TXT / MD 文件路径")
+    p_fix.add_argument("chapter", type=int, help="章号（1 起）")
+    p_fix.add_argument("index", type=int, help="段号（review 命令中显示）")
+    p_fix.add_argument("speaker", help="正确的角色名或别称")
 
     p_voices = sub.add_parser("voices", help="音色资产管理")
     vsub = p_voices.add_subparsers(dest="voices_command", required=True)
@@ -414,10 +608,18 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_annotate(args)
     if args.command == "synth":
         return _cmd_synth(args)
+    if args.command == "m4b":
+        return _cmd_m4b(args)
+    if args.command == "epub":
+        return _cmd_epub(args)
     if args.command == "run":
         return _cmd_run(args)
     if args.command == "evaluate":
         return _cmd_evaluate(args)
+    if args.command == "review":
+        return _cmd_review(args)
+    if args.command == "fix":
+        return _cmd_fix(args)
     if args.command == "voices":
         return _cmd_voices(args)
     return 1

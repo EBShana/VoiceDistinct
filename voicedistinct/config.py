@@ -22,6 +22,7 @@ class Settings:
     tts_concurrency: int
     narrator_voice: str
     data_dir: Path
+    llm_thinking: str = ""
 
     @classmethod
     def from_env(cls, env_file: str | Path | None = None) -> "Settings":
@@ -42,6 +43,7 @@ class Settings:
             tts_concurrency=int(os.getenv("TTS_CONCURRENCY", "3")),
             narrator_voice=os.getenv("NARRATOR_VOICE", ""),
             data_dir=Path(os.getenv("DATA_DIR", "./data")),
+            llm_thinking=os.getenv("LLM_THINKING", ""),
         )
 
     def require_llm_key(self) -> None:

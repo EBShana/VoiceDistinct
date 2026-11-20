@@ -137,3 +137,36 @@ def test_cache_key_stable():
     v = VoiceSpec("桐人", "preset", "苏打")
     b = FakeBackend()
     assert cache_key(b, seg, v) == cache_key(b, dict(seg), VoiceSpec("桐人", "preset", "苏打"))
+
+
+def test_outcome_segments_parallel_to_wavs(tmp_path):
+    segs = _segments(3)
+    b = FakeBackend(fail_texts={"台词1。"})
+    out = synth_chapter(b, segs, _voices(), tmp_path / "cache")
+    assert [s["index"] for s in out.segments] == [0, 2]
+    assert len(out.segments) == len(out.wav_paths)
+
+
+def test_multiparagraph_narration_split(tmp_path):
+    segs = [
+        {"index": 0, "kind": "narration", "text": "第一段。\n\n第二段。\n第三段。",
+         "speaker": "旁白", "instruct": ""},
+        {"index": 1, "kind": "dialogue", "text": "台词。\n续行。", "speaker": "桐人", "instruct": ""},
+    ]
+    b = FakeBackend()
+    out = synth_chapter(b, segs, _voices(), tmp_path / "cache")
+    assert [t for t, _, _ in b.calls] == ["第一段。", "第二段。", "第三段。", "台词。\n续行。"]
+    assert [s["index"] for s in out.segments] == [0, 1, 2, 3]
+    assert all(s["speaker"] == "旁白" for s in out.segments[:3])
+
+
+def test_split_narration_cached_per_paragraph(tmp_path):
+    segs = [{"index": 0, "kind": "narration", "text": "甲。\n乙。", "speaker": "旁白", "instruct": ""}]
+    cache = tmp_path / "cache"
+    b1 = FakeBackend()
+    synth_chapter(b1, segs, _voices(), cache)
+    assert len(b1.calls) == 2
+    b2 = FakeBackend()
+    out = synth_chapter(b2, segs, _voices(), cache)
+    assert out.cached == 2
+    assert b2.calls == []
