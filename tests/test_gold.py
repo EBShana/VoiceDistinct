@@ -145,12 +145,20 @@ def test_passerby_migration(tmp_path):
 
 def test_few_shot_examples_injected(pipeline):
     book, _, llm, _ = pipeline
+    book.write_text(
+        "第一章 相遇\n桐人说：“你好。”\n“你也好。”\n“第三句。”\n",
+        encoding="utf-8",
+    )
     assert main(["run", str(book)]) == 0
     assert main(["fix", str(book), "1", "2", "亚丝娜"]) == 0
+    calls = len(llm.users)
     assert main(["annotate", str(book), "--chapter", "1"]) == 0
+    # 金标句被锚定不再问 LLM，未知句仍触发调用且带 few-shot 示例
+    assert len(llm.users) == calls + 1
     prompt = llm.users[-1]
     assert "金标" in prompt
     assert "「你也好。」→ 亚丝娜" in prompt
+    assert "已标注：亚丝娜" in prompt
 
 
 def test_review_threshold_configurable(pipeline):

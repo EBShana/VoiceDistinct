@@ -1,11 +1,18 @@
 import difflib
 import json
+import re
 
 from ..llm import LLMClient
 from ..models import PRONOUNS, Character, Segment
 from .anchors import build_name_map, detect_anchor
 from .parity import LineState, apply_vocative, build_runs, verify_runs
 from .segmenter import split_units
+
+_AFTERWORD_RE = re.compile(r"^(?:后记|後記|afterword)(?:[\s：:].*)?$", re.IGNORECASE)
+
+
+def is_afterword(title: str) -> bool:
+    return bool(_AFTERWORD_RE.match(title.strip()))
 
 ANNOTATE_SYSTEM_PROMPT = """你是中文有声书朗读导演。为小说片段中未标注的对话判断说话人，并给出声音导演指令。
 已知角色（含别称）会一并提供。片段按行编号：[旁白]是叙述，[对话]是台词；带"已标注"的对话是锚点，不可更改。
@@ -75,7 +82,16 @@ def annotate_chapter(
     *,
     examples: list[dict] | None = None,
     review_threshold: float = 0.8,
+    force_narration: bool = False,
+    gold_lines: list[dict] | None = None,
 ) -> list[Segment]:
+    if force_narration:
+        # 后记是作者对读者说话，引文也不属于任何角色
+        body = re.sub(r"[“”「」『』]", "", text).strip()
+        return (
+            [Segment(0, "narration", body, "旁白", 1.0, "rule", "平稳叙述")]
+            if body else []
+        )
     units = split_units(text)
     name_map = build_name_map(characters)
     states: dict[int, LineState] = {}
@@ -97,6 +113,23 @@ def annotate_chapter(
             state.anchored = True
             last_speaker = state.speaker
         states[i] = state
+
+    if gold_lines:
+        # 人工金标是真值：覆盖规则锚点，并作为 parity 相位基准纠正相邻翻转
+        pool: dict[str, list[str]] = {}
+        for g in gold_lines:
+            pool.setdefault("".join(g["text"].split()), []).append(g["speaker"])
+        for i, u in enumerate(units):
+            if u.kind != "dialogue":
+                continue
+            speakers = pool.get("".join(u.text.split()))
+            if speakers:
+                state = states[i]
+                state.speaker = speakers.pop(0)
+                state.source = "gold"
+                state.confidence = 0.99
+                state.anchored = True
+                state.instruct = ""
 
     unknown = [i for i, s in states.items() if s.speaker is None]
     if unknown and client is not None:

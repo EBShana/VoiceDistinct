@@ -114,3 +114,63 @@ def test_epub_front_matter_and_insert_pages(tmp_path):
 def test_missing_file(tmp_path):
     with pytest.raises(FileNotFoundError):
         load_book(tmp_path / "nope.epub")
+
+
+def _epub_with_image(tmp_path, name, *, uid, file_name, meta):
+    book = epub.EpubBook()
+    book.set_identifier("cov")
+    book.set_title("封面测试")
+    book.set_language("zh")
+    img = epub.EpubItem(
+        uid=uid, file_name=file_name, media_type="image/jpeg", content=b"jpegbytes"
+    )
+    book.add_item(img)
+    if meta:
+        book.add_metadata(
+            "OPF", "cover", uid, {"name": "cover", "content": uid}
+        )
+    c = epub.EpubHtml(title="c", file_name="c.xhtml", lang="zh")
+    c.content = "<html><body><p>正文。</p></body></html>"
+    book.add_item(c)
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = ["nav", c]
+    path = tmp_path / name
+    epub.write_epub(str(path), book)
+    return path
+
+
+def test_extract_cover_via_epub2_meta(tmp_path):
+    from voicedistinct.parsing.epub import extract_cover
+
+    path = _epub_with_image(
+        tmp_path, "meta.epub", uid="my-cover", file_name="images/front.jpg", meta=True
+    )
+    assert extract_cover(path) == (b"jpegbytes", ".jpg")
+
+
+def test_extract_cover_filename_fallback(tmp_path):
+    from voicedistinct.parsing.epub import extract_cover
+
+    path = _epub_with_image(
+        tmp_path, "fb.epub", uid="img01", file_name="cover.jpg", meta=False
+    )
+    assert extract_cover(path) == (b"jpegbytes", ".jpg")
+
+
+def test_extract_cover_missing(tmp_path):
+    from voicedistinct.parsing.epub import extract_cover
+
+    book = epub.EpubBook()
+    book.set_identifier("nocov")
+    book.set_title("无封面")
+    book.set_language("zh")
+    c = epub.EpubHtml(title="c", file_name="c.xhtml", lang="zh")
+    c.content = "<html><body><p>正文。</p></body></html>"
+    book.add_item(c)
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = ["nav", c]
+    path = tmp_path / "nocov.epub"
+    epub.write_epub(str(path), book)
+    assert extract_cover(path) is None

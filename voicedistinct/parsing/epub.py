@@ -1,11 +1,41 @@
 from pathlib import Path
 
 from bs4 import BeautifulSoup
-from ebooklib import ITEM_DOCUMENT, epub
+from ebooklib import ITEM_DOCUMENT, ITEM_IMAGE, epub
 
 from ..models import Book, Chapter
 from .cleaner import html_to_text, normalize_text
 from .txt import split_chapters
+
+
+def extract_cover(path: Path) -> tuple[bytes, str] | None:
+    """提取 EPUB 封面图，返回 (图片字节, 扩展名)；找不到返回 None。"""
+    book = epub.read_epub(str(path))
+    item = None
+    # EPUB2 的 <meta name="cover" content="item-id"/> 被 ebooklib 收进 OPF meta 列表
+    for _value, attrs in book.metadata.get(
+        "http://www.idpf.org/2007/opf", {}
+    ).get("meta", []):
+        if attrs.get("name") == "cover":
+            candidate = book.get_item_with_id(attrs.get("content", ""))
+            if candidate is not None and candidate.get_type() == ITEM_IMAGE:
+                item = candidate
+                break
+    images = list(book.get_items_of_type(ITEM_IMAGE))
+    if item is None:
+        item = next(
+            (i for i in images if "cover-image" in getattr(i, "properties", [])),
+            None,
+        )
+    if item is None:
+        item = next(
+            (i for i in images
+             if "cover" in i.id.lower() or "cover" in i.file_name.lower()),
+            None,
+        )
+    if item is None:
+        return None
+    return item.get_content(), Path(item.file_name).suffix or ".jpg"
 
 
 def _meta(book: epub.EpubBook, name: str) -> str | None:

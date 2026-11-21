@@ -122,3 +122,82 @@ def test_unverified_llm_judgment_needs_review():
     dialogue = [s for s in segments if s.kind == "dialogue"]
     assert all(s.source == "llm" and s.confidence == 0.75 for s in dialogue)
     assert all(s.needs_review for s in dialogue)
+
+
+def test_is_afterword():
+    from voicedistinct.attribution import is_afterword
+
+    assert is_afterword("后记")
+    assert is_afterword("后记：渡航")
+    assert is_afterword("Afterword")
+    assert not is_afterword("尾声")
+    assert not is_afterword("第一章 起点")
+
+
+def test_force_narration_skips_llm():
+    from voicedistinct.attribution import annotate_chapter
+
+    class Boom:
+        def chat_json(self, *a, **kw):
+            raise AssertionError("后记不应调用 LLM")
+
+    segments = annotate_chapter(
+        Boom(), '作者说：“柠檬汁”。\n第二段。', [], force_narration=True
+    )
+    assert len(segments) == 1
+    assert segments[0].kind == "narration"
+    assert segments[0].speaker == "旁白"
+    assert "柠檬汁" in segments[0].text
+    assert "“" not in segments[0].text
+
+
+def test_gold_anchor_fixes_flipped_run_without_rule_anchor():
+    # 无规则锚点的双人对话整段相位翻转：金标锚点确立相位后 parity 自动纠正
+    text = "“甲一。”\n“乙一。”\n“甲二。”\n“乙二。”\n“甲三。”"
+    llm = FakeLLM([
+        {"i": i, "speaker": sp}
+        for i, sp in enumerate(["亚丝娜", "桐人", "亚丝娜", "桐人", "亚丝娜"])
+    ])
+    segments = annotate_chapter(
+        llm, text, CHARS, gold_lines=[{"text": "甲三。", "speaker": "桐人"}]
+    )
+    assert [s.speaker for s in segments] == ["桐人", "亚丝娜", "桐人", "亚丝娜", "桐人"]
+    assert [s.source for s in segments[:4]] == ["parity_fix"] * 4
+    assert segments[4].source == "gold"
+    assert segments[4].confidence == 0.99
+    assert not any(s.needs_review for s in segments)
+
+
+def test_gold_anchor_skips_llm_for_known_lines():
+    text = "“已知句。”\n“未知句。”"
+    llm = FakeLLM([{"i": 1, "speaker": "桐人", "instruct": "平静"}])
+    segments = annotate_chapter(
+        llm, text, CHARS, gold_lines=[{"text": "已知句。", "speaker": "亚丝娜"}]
+    )
+    assert segments[0].speaker == "亚丝娜"
+    assert segments[0].source == "gold"
+    assert "已标注：亚丝娜" in llm.calls[0]
+    assert "[1] 对话：" in llm.calls[0]
+    assert segments[1].speaker == "桐人"
+
+
+def test_gold_anchor_repeated_text_matches_sequentially():
+    text = "“是。”\n“是。”"
+    segments = annotate_chapter(
+        None, text, CHARS,
+        gold_lines=[
+            {"text": "是。", "speaker": "桐人"},
+            {"text": "是。", "speaker": "亚丝娜"},
+        ],
+    )
+    assert [s.speaker for s in segments] == ["桐人", "亚丝娜"]
+    assert all(s.source == "gold" for s in segments)
+
+
+def test_gold_anchor_overrides_rule_anchor():
+    text = "桐人说：“你好。”"
+    segments = annotate_chapter(
+        None, text, CHARS, gold_lines=[{"text": "你好。", "speaker": "亚丝娜"}]
+    )
+    assert segments[1].speaker == "亚丝娜"
+    assert segments[1].source == "gold"

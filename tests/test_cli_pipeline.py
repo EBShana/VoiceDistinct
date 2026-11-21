@@ -167,3 +167,83 @@ def test_fix_rejects_unknown_speaker_and_segment(pipeline):
         main(["fix", str(book), "1", "2", "不存在"])
     with pytest.raises(SystemExit, match="段不存在"):
         main(["fix", str(book), "1", "99", "亚丝娜"])
+
+
+def test_run_skips_annotated_chapters(pipeline):
+    book, settings, llm, backend = pipeline
+    book.write_text(
+        "第一章 相遇\n桐人说：“你好。”\n“你也好。”\n"
+        "第二章 离别\n“再见。”\n",
+        encoding="utf-8",
+    )
+    assert main(["characters", str(book)]) == 0
+    assert main(["annotate", str(book), "--chapter", "1"]) == 0
+    assert main(["fix", str(book), "1", "2", "亚丝娜"]) == 0
+    calls = len(llm.calls)
+    assert main(["run", str(book)]) == 0
+    # 只有第二章过 LLM；第一章不重标
+    assert len(llm.calls) == calls + 1
+
+    from voicedistinct.store import Store
+    store = Store(settings.data_dir / "voicedistinct.db")
+    book_id = store.get_book_id(str(book.resolve()))
+    segs1 = store.list_segments(book_id, 0)
+    assert segs1[2]["speaker"] == "亚丝娜"
+    assert segs1[2]["source"] == "manual"
+    assert store.list_segments(book_id, 1)
+    store.close()
+
+
+def test_run_afterword_is_narration(pipeline):
+    book, settings, _, _ = pipeline
+    book.write_text(
+        "第一章 相遇\n桐人说：“你好。”\n"
+        "后记\n作者说：“柠檬汁”。\n",
+        encoding="utf-8",
+    )
+    assert main(["run", str(book)]) == 0
+    from voicedistinct.store import Store
+    store = Store(settings.data_dir / "voicedistinct.db")
+    book_id = store.get_book_id(str(book.resolve()))
+    segs = store.list_segments(book_id, 1)
+    assert segs and all(s["kind"] == "narration" for s in segs)
+    assert all(s["speaker"] == "旁白" for s in segs)
+    store.close()
+
+
+def test_review_sample_high_confidence(pipeline, capsys, monkeypatch):
+    book, settings, _, _ = pipeline
+    assert main(["run", str(book)]) == 0
+    capsys.readouterr()
+    # 你好。是锚点 0.98 不进复核队列；--sample 把它抽出来
+    assert main(["review", str(book), "--sample", "1"]) == 0
+    out = capsys.readouterr().out
+    assert "抽样" in out
+    assert "你好。" in out
+
+    inputs = iter(["s", ""])  # 跳过待复核句，确认抽中的锚点句
+    monkeypatch.setattr("builtins.input", lambda *a: next(inputs))
+    assert main(["review", str(book), "--sample", "1", "-i"]) == 0
+    from voicedistinct.store import Store
+    store = Store(settings.data_dir / "voicedistinct.db")
+    book_id = store.get_book_id(str(book.resolve()))
+    segs = store.list_segments(book_id, 0)
+    assert segs[1]["source"] == "confirmed"
+    store.close()
+
+
+def test_annotate_injects_gold_anchors(pipeline, capsys):
+    book, settings, _, _ = pipeline
+    assert main(["run", str(book)]) == 0
+    assert main(["confirm", str(book), "1", "1"]) == 0
+    capsys.readouterr()
+    assert main(["annotate", str(book), "--chapter", "1"]) == 0
+    out = capsys.readouterr().out
+    assert "金标锚点 1 句" in out
+    from voicedistinct.store import Store
+    store = Store(settings.data_dir / "voicedistinct.db")
+    book_id = store.get_book_id(str(book.resolve()))
+    segs = store.list_segments(book_id, 0)
+    assert segs[1]["speaker"] == "桐人"
+    assert segs[1]["source"] == "confirmed"
+    store.close()

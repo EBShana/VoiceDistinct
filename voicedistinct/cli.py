@@ -96,7 +96,7 @@ def _gold_examples(segments: list[dict], limit: int = 20) -> list[dict]:
 
 
 def _cmd_annotate(args) -> int:
-    from .attribution import annotate_chapter
+    from .attribution import annotate_chapter, is_afterword
     from .llm import LLMClient
 
     settings = Settings.from_env()
@@ -125,15 +125,24 @@ def _cmd_annotate(args) -> int:
         settings.llm_base_url, settings.llm_api_key, settings.llm_model,
         thinking=settings.llm_thinking,
     )
-    examples = _gold_examples(store.list_segments(book_id))
+    all_segs = store.list_segments(book_id)
+    examples = _gold_examples(all_segs)
     if examples:
         print(f"金标 few-shot：{len(examples)} 句已确认对话注入提示词")
     all_segments = []
     try:
         for ch in chapters:
+            afterword = is_afterword(ch.title)
+            gold_lines = [
+                {"text": s["text"], "speaker": s["speaker"]}
+                for s in all_segs
+                if s["chapter_idx"] == ch.index and s["kind"] == "dialogue"
+                and s["source"] in ("manual", "confirmed")
+            ]
             segments = annotate_chapter(
                 client, ch.text, characters,
                 examples=examples, review_threshold=settings.review_threshold,
+                force_narration=afterword, gold_lines=gold_lines,
             )
             store.save_segments(book_id, ch.index, segments)
             all_segments.extend(
@@ -142,8 +151,11 @@ def _cmd_annotate(args) -> int:
             )
             dialogue = [s for s in segments if s.kind == "dialogue"]
             review = [s for s in dialogue if s.needs_review]
+            note = "（后记，整章旁白）" if afterword else (
+                f"（金标锚点 {len(gold_lines)} 句）" if gold_lines else ""
+            )
             print(f"[{ch.index + 1:02d}] {ch.title}：{len(segments)} 段，"
-                  f"对话 {len(dialogue)} 句，待复核 {len(review)} 句")
+                  f"对话 {len(dialogue)} 句，待复核 {len(review)} 句{note}")
             for s in dialogue:
                 mark = " ⚠" if s.needs_review else ""
                 print(f"    {s.speaker}（{s.source} {s.confidence:.2f}）{mark}：{s.text}")
@@ -294,12 +306,16 @@ def _cmd_run(args) -> int:
             return rc
 
     print("── 阶段 2/3：说话人归属 ──")
-    if len(annotated) >= len(book.chapters):
+    missing = [c for c in book.chapters if c.index not in annotated]
+    if not missing:
         print("全部章节已标注，跳过（如需重新标注请单独运行 annotate 命令）")
     else:
-        rc = _cmd_annotate(Namespace(path=args.path, chapter=None, json=None))
-        if rc:
-            return rc
+        if annotated:
+            print(f"续跑：跳过已标注的 {len(annotated)} 章，只标注剩余 {len(missing)} 章")
+        for c in missing:
+            rc = _cmd_annotate(Namespace(path=args.path, chapter=c.index + 1, json=None))
+            if rc:
+                return rc
 
     print("── 阶段 3/3：语音合成 ──")
     return _cmd_synth(Namespace(
@@ -382,6 +398,19 @@ def _cmd_review(args) -> int:
         if s["kind"] == "dialogue" and s["needs_review"]
         and (args.chapter is None or s["chapter_idx"] == args.chapter - 1)
     ]
+    if args.sample:
+        import random
+
+        pool = [
+            s for s in segments
+            if s["kind"] == "dialogue" and not s["needs_review"]
+            and s["source"] not in ("manual", "confirmed")
+            and s["confidence"] >= settings.review_threshold
+            and (args.chapter is None or s["chapter_idx"] == args.chapter - 1)
+        ]
+        for s in random.sample(pool, min(args.sample, len(pool))):
+            s["_sample"] = True
+            pending.append(s)
     if not pending:
         store.close()
         print("没有待复核的对话段")
@@ -390,9 +419,10 @@ def _cmd_review(args) -> int:
         store.close()
         print(f"待复核 {len(pending)} 句：")
         for s in pending:
+            mark = "（抽样）" if s.get("_sample") else ""
             print(
                 f"  [第{s['chapter_idx'] + 1}章 段{s['index']}] "
-                f"{s['speaker']}（{s['source']} {s['confidence']:.2f}）：{s['text']}"
+                f"{s['speaker']}（{s['source']} {s['confidence']:.2f}）{mark}：{s['text']}"
             )
         print(f"修正：voicedistinct fix {args.path} <章> <段> <角色>")
         print(f"交互复核：voicedistinct review {args.path} -i")
@@ -413,9 +443,10 @@ def _cmd_review(args) -> int:
     print(f"可用角色：{names}")
     try:
         for s in pending:
+            mark = " [抽样]" if s.get("_sample") else ""
             print(
                 f"\n[第{s['chapter_idx'] + 1}章 段{s['index']}] "
-                f"当前={s['speaker']}（{s['source']} {s['confidence']:.2f}）"
+                f"当前={s['speaker']}（{s['source']} {s['confidence']:.2f}）{mark}"
             )
             prev, nxt = context(s, -1), context(s, 1)
             if prev:
@@ -636,6 +667,7 @@ def _cmd_voices(args) -> int:
 
 def _cmd_m4b(args) -> int:
     import re
+    import tempfile
 
     from .audio.m4b import build_m4b
 
@@ -661,11 +693,23 @@ def _cmd_m4b(args) -> int:
     if missing:
         print(f"⚠ 第 {'、'.join(missing)} 章尚未合成，M4B 只包含已有章节")
     out = Path(args.out) if args.out else audio_dir / f"{safe(book.title)}.m4b"
-    duration = build_m4b(
-        chapters, out, title=book.title, artist=book.author or "", bitrate=args.bitrate,
-        subtitles=[mp3.with_suffix(".srt") for mp3, _ in chapters],
-    )
-    print(f"已生成：{out}（{len(chapters)} 章 · {duration / 60:.1f} 分钟）")
+    with tempfile.TemporaryDirectory(prefix="vd_cover_") as td:
+        cover = Path(args.cover) if args.cover else None
+        if cover is None and Path(book.source_path).suffix.lower() == ".epub":
+            from .parsing.epub import extract_cover
+
+            found = extract_cover(Path(book.source_path))
+            if found:
+                data, suffix = found
+                cover = Path(td) / f"cover{suffix}"
+                cover.write_bytes(data)
+        duration = build_m4b(
+            chapters, out, title=book.title, artist=book.author or "", bitrate=args.bitrate,
+            subtitles=[mp3.with_suffix(".srt") for mp3, _ in chapters],
+            cover=cover,
+        )
+        cover_note = " · 含封面" if cover is not None and cover.exists() else ""
+    print(f"已生成：{out}（{len(chapters)} 章 · {duration / 60:.1f} 分钟{cover_note}）")
     return 0
 
 
@@ -766,6 +810,7 @@ def main(argv: list[str] | None = None) -> int:
     p_m4b.add_argument("--out", metavar="FILE", help="输出 M4B 路径（默认音频目录下 <书名>.m4b）")
     p_m4b.add_argument("--audio-dir", metavar="DIR", help="章节 MP3 所在目录（默认同 synth 输出）")
     p_m4b.add_argument("--bitrate", default="64k", help="AAC 码率（默认 64k）")
+    p_m4b.add_argument("--cover", metavar="IMG", help="封面图路径（默认从原 EPUB 提取）")
 
     p_epub = sub.add_parser("epub", help="打包 EPUB3 Media Overlays（文字高亮跟读）")
     p_epub.add_argument("path", help="EPUB / TXT / MD 文件路径")
@@ -790,6 +835,8 @@ def main(argv: list[str] | None = None) -> int:
     p_review.add_argument("--chapter", type=int, metavar="N", help="只看第 N 章（1 起）")
     p_review.add_argument("-i", "--interactive", action="store_true",
                           help="逐句交互复核：回车确认 / 输入角色名修正 / s 跳过 / q 退出")
+    p_review.add_argument("--sample", type=int, metavar="N",
+                          help="额外随机抽查 N 句高置信度对话（锚点/parity 盲区）")
 
     p_confirm = sub.add_parser("confirm", help="确认若干段说话人正确（沉淀为金标）")
     p_confirm.add_argument("path", help="EPUB / TXT / MD 文件路径")

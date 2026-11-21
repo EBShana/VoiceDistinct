@@ -112,3 +112,46 @@ def test_m4b_missing_srt_skipped(tmp_path):
         capture_output=True, text=True,
     )
     assert proc.stdout.strip() == ""
+
+
+def _jpeg(path):
+    subprocess.run(
+        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+         "-f", "lavfi", "-i", "color=c=red:s=64x64:d=1",
+         "-frames:v", "1", str(path)],
+        check=True,
+    )
+    return path
+
+
+def test_m4b_cover_embedded(tmp_path):
+    a = _mp3(tmp_path / "a.mp3", 1)
+    cover = _jpeg(tmp_path / "cover.jpg")
+    out = tmp_path / "book.m4b"
+    build_m4b([(a, "章")], out, title="t", cover=cover)
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v",
+         "-show_entries", "stream=codec_name:stream_disposition=attached_pic",
+         "-of", "csv=p=0", str(out)],
+        capture_output=True, text=True,
+    )
+    assert "mjpeg" in proc.stdout
+    assert "1" in proc.stdout
+
+
+def test_m4b_cover_with_subtitles(tmp_path):
+    a = _mp3(tmp_path / "a.mp3", 1)
+    (tmp_path / "a.srt").write_text(
+        "1\n00:00:00,000 --> 00:00:01,000\n甲。\n", encoding="utf-8"
+    )
+    cover = _jpeg(tmp_path / "cover.jpg")
+    out = tmp_path / "book.m4b"
+    build_m4b([(a, "章")], out, title="t",
+              subtitles=[tmp_path / "a.srt"], cover=cover)
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name",
+         "-of", "csv=p=0", str(out)],
+        capture_output=True, text=True,
+    )
+    assert "mov_text" in proc.stdout
+    assert "mjpeg" in proc.stdout
