@@ -1,7 +1,7 @@
 import re
 from dataclasses import dataclass
 
-SPECIAL_SPEAKERS = {"旁白", "路人"}
+SPECIAL_SPEAKERS = {"旁白", "男路人", "女路人"}
 
 
 @dataclass

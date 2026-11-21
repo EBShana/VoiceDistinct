@@ -3,16 +3,40 @@ from dataclasses import dataclass
 
 from .anchors import _VERB_RE
 
-_QUOTE_PATTERNS = [
-    re.compile(r"“[^”]*”", re.DOTALL),
-    re.compile(r"「[^」]*」", re.DOTALL),
-    re.compile(r"『[^』]*』", re.DOTALL),
-]
+# 同式引号可嵌套（「…「自我」…」），按深度配对，回到 0 层才闭合
+_QUOTE_PAIRS = (("“", "”"), ("「", "」"), ("『", "』"))
 _QUOTE_CHARS = "“”「」『』"
 _SENTENCE_END = "。！？!?…"
-_ANY_QUOTE = re.compile("|".join(p.pattern for p in _QUOTE_PATTERNS))
 # 发声动词后只允许轻量补语（"喊了声"/"补充了一句"），排除"说起来比起"这类话语标记
 _TAG_BEFORE = re.compile(rf"(?:{_VERB_RE})(?:了)?(?:一?[句声])?[^。！？\n]{{0,2}}$")
+
+
+def _quote_spans(text: str) -> list[tuple[int, int]]:
+    spans = []
+    for opener, closer in _QUOTE_PAIRS:
+        depth = 0
+        start = -1
+        for i, ch in enumerate(text):
+            if ch == opener:
+                if depth == 0:
+                    start = i
+                depth += 1
+            elif ch == closer and depth:
+                depth -= 1
+                if depth == 0:
+                    spans.append((start, i + 1))
+    return spans
+
+
+def _strip_quote_spans(line: str) -> str:
+    out = []
+    pos = 0
+    for s, e in sorted(_quote_spans(line)):
+        if s >= pos:
+            out.append(line[pos:s])
+            pos = e
+    out.append(line[pos:])
+    return re.sub(f"[{_QUOTE_CHARS}]", "", "".join(out))
 
 
 @dataclass
@@ -33,7 +57,7 @@ def _is_dialogue(text: str, start: int, end: int, inner: str) -> bool:
         line_end = len(text)
     before = text[line_start:start].strip()
     after = text[end:line_end].strip()
-    line_clean = _ANY_QUOTE.sub("", text[line_start:line_end])
+    line_clean = _strip_quote_spans(text[line_start:line_end])
     if not line_clean.strip(" \t，。、"):
         return True
     if before.endswith(("：", ":")):
@@ -48,10 +72,7 @@ def _is_dialogue(text: str, start: int, end: int, inner: str) -> bool:
 
 
 def split_units(text: str) -> list[RawUnit]:
-    spans = []
-    for pat in _QUOTE_PATTERNS:
-        for m in pat.finditer(text):
-            spans.append((m.start(), m.end()))
+    spans = _quote_spans(text)
     spans.sort(key=lambda s: (s[0], -(s[1] - s[0])))
     accepted: list[tuple[int, int]] = []
     for start, end in spans:

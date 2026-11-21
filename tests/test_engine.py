@@ -5,7 +5,8 @@ CHARS = [
     Character(name="桐人", gender="男", speaking_style="冷静简短"),
     Character(name="亚丝娜", gender="女", speaking_style="温柔坚定"),
     Character(name="旁白", role="special"),
-    Character(name="路人", role="special"),
+    Character(name="男路人", role="special"),
+    Character(name="女路人", role="special"),
 ]
 
 
@@ -91,7 +92,7 @@ def test_unknown_speaker_falls_back_to_passerby():
     text = "“有人吗？”"
     llm = FakeLLM([{"i": 0, "speaker": "神秘人", "instruct": "试探"}])
     segments = annotate_chapter(llm, text, CHARS)
-    assert segments[0].speaker == "路人"
+    assert segments[0].speaker == "男路人"
     assert segments[0].confidence == 0.5
     assert segments[0].needs_review
 
@@ -107,7 +108,7 @@ def test_no_client_fallback():
     segments = annotate_chapter(None, GOLD_TEXT, CHARS)
     dialogue = [s for s in segments if s.kind == "dialogue"]
     assert dialogue[0].speaker == "亚丝娜"
-    assert all(s.speaker == "路人" and s.needs_review for s in dialogue[1:])
+    assert all(s.speaker == "男路人" and s.needs_review for s in dialogue[1:])
 
 
 def test_unverified_llm_judgment_needs_review():

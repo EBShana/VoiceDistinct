@@ -23,6 +23,7 @@ class Settings:
     narrator_voice: str
     data_dir: Path
     llm_thinking: str = ""
+    review_threshold: float = 0.8
 
     @classmethod
     def from_env(cls, env_file: str | Path | None = None) -> "Settings":
@@ -44,6 +45,7 @@ class Settings:
             narrator_voice=os.getenv("NARRATOR_VOICE", ""),
             data_dir=Path(os.getenv("DATA_DIR", "./data")),
             llm_thinking=os.getenv("LLM_THINKING", ""),
+            review_threshold=float(os.getenv("REVIEW_THRESHOLD", "0.8")),
         )
 
     def require_llm_key(self) -> None:

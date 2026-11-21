@@ -5,7 +5,7 @@ from .base import TTSBackend, VoiceSpec
 
 _MIMO_GENDER_VOICES = {"男": "苏打", "女": "冰糖"}
 _MIMO_NARRATOR = "白桦"
-_MIMO_PASSERBY = "苏打"
+_MIMO_PASSERBY_VOICES = {"男路人": "苏打", "女路人": "冰糖"}
 
 
 def _default_voice_id(backend_name: str, speaker: str, gender: str) -> str:
@@ -13,8 +13,8 @@ def _default_voice_id(backend_name: str, speaker: str, gender: str) -> str:
         return ""
     if speaker == "旁白":
         return _MIMO_NARRATOR
-    if speaker == "路人":
-        return _MIMO_PASSERBY
+    if speaker in _MIMO_PASSERBY_VOICES:
+        return _MIMO_PASSERBY_VOICES[speaker]
     return _MIMO_GENDER_VOICES.get(gender, _MIMO_NARRATOR)
 
 

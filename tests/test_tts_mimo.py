@@ -148,6 +148,46 @@ def test_missing_audio_field():
     b.close()
 
 
+def _rejected(request):
+    return httpx.Response(200, json={"choices": [{
+        "finish_reason": "content_filter",
+        "message": {"content": "The request was rejected because it was considered high risk"},
+    }]})
+
+
+def test_retry_on_content_filter(monkeypatch):
+    calls = []
+    sleeps = []
+    monkeypatch.setattr("voicedistinct.tts.mimo.time.sleep", sleeps.append)
+
+    def handler(request):
+        calls.append(1)
+        if len(calls) == 1:
+            return _rejected(request)
+        return _ok(request)
+
+    b = _backend(handler)
+    assert b.synthesize("你好。", VoiceSpec("v", "preset", "冰糖")) == WAV
+    assert len(calls) == 2
+    assert sleeps == [1]
+    b.close()
+
+
+def test_content_filter_exhausted(monkeypatch):
+    calls = []
+    monkeypatch.setattr("voicedistinct.tts.mimo.time.sleep", lambda *_: None)
+
+    def handler(request):
+        calls.append(1)
+        return _rejected(request)
+
+    b = _backend(handler)
+    with pytest.raises(TTSError, match="风控"):
+        b.synthesize("你好。", VoiceSpec("v", "preset", "冰糖"))
+    assert len(calls) == 3
+    b.close()
+
+
 def test_no_proxy_ipv6_regression(monkeypatch):
     monkeypatch.setenv("NO_PROXY", "[::1],localhost")
     b = _backend(_ok)

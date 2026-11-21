@@ -29,6 +29,34 @@ def test_multiline_dialogue():
     assert units[0].text == "第一行\n第二行"
 
 
+def test_same_style_nested_quotes_stay_one_unit():
+    text = (
+        "「不是这样的吧……跟我提「自我」。而且不是「自我」吧？所谓真正的自我……」\n"
+        "「自己不能客观的正视自己才对吧」"
+    )
+    units = split_units(text)
+    assert [u.kind for u in units] == ["dialogue", "dialogue"]
+    assert units[0].text == "不是这样的吧……跟我提「自我」。而且不是「自我」吧？所谓真正的自我……"
+    assert units[1].text == "自己不能客观的正视自己才对吧"
+
+
+def test_same_style_nested_curly_quotes():
+    units = split_units("“他说“你好”。然后走了。”")
+    assert len(units) == 1
+    assert units[0].kind == "dialogue"
+    assert units[0].text == "他说“你好”。然后走了。"
+
+
+def test_consecutive_corner_quotes_separate():
+    units = split_units("「你好。」「再见。」")
+    assert [u.text for u in units] == ["你好。", "再见。"]
+
+
+def test_mention_in_narration_not_dialogue():
+    units = split_units("他提到「自我」的重要性。")
+    assert [u.kind for u in units] == ["narration"]
+
+
 def test_adjacent_dialogues_no_gap():
     units = split_units("“甲。”“乙。”")
     assert [u.kind for u in units] == ["dialogue", "dialogue"]

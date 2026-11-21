@@ -1,10 +1,15 @@
 import base64
+import re
 import threading
+import time
 from pathlib import Path
 
 import httpx
 
 from .base import TTSBackend, TTSError, VoiceSpec, post_with_retry, ref_data_uri
+
+# MiMo 把风控拒绝当正常 200 内容返回，且判定有随机性，识别后重试
+_REJECTION_RE = re.compile(r"request was rejected.*high risk", re.IGNORECASE | re.DOTALL)
 
 
 class MiMoBackend(TTSBackend):
@@ -69,22 +74,26 @@ class MiMoBackend(TTSBackend):
             audio = {"format": "wav", "voice": voice.voice_id}
             model = self.tts_model
 
-        resp = post_with_retry(
-            self._http,
-            "/chat/completions",
-            {"model": model, "messages": messages, "audio": audio},
-            max_retries=self.max_retries,
-        )
-        data = resp.json()
-        try:
-            audio_b64 = data["choices"][0]["message"]["audio"]["data"]
-        except (KeyError, IndexError, TypeError):
-            raise TTSError(f"MiMo 响应缺少音频字段：{resp.text[:200]}")
-        usage = data.get("usage") or {}
-        with self._usage_lock:
-            self.total_prompt_tokens += usage.get("prompt_tokens", 0)
-            self.total_completion_tokens += usage.get("completion_tokens", 0)
-        return base64.b64decode(audio_b64)
+        payload = {"model": model, "messages": messages, "audio": audio}
+        for attempt in range(self.max_retries):
+            resp = post_with_retry(
+                self._http, "/chat/completions", payload,
+                max_retries=self.max_retries,
+            )
+            data = resp.json()
+            try:
+                audio_b64 = data["choices"][0]["message"]["audio"]["data"]
+            except (KeyError, IndexError, TypeError):
+                if _REJECTION_RE.search(resp.text):
+                    time.sleep(min(2**attempt, 8))
+                    continue
+                raise TTSError(f"MiMo 响应缺少音频字段：{resp.text[:200]}")
+            usage = data.get("usage") or {}
+            with self._usage_lock:
+                self.total_prompt_tokens += usage.get("prompt_tokens", 0)
+                self.total_completion_tokens += usage.get("completion_tokens", 0)
+            return base64.b64decode(audio_b64)
+        raise TTSError(f"MiMo 风控拒绝（重试 {self.max_retries} 次仍失败）：{text[:50]}")
 
     def close(self) -> None:
         self._http.close()

@@ -4,7 +4,7 @@ from pathlib import Path
 
 # 规则集中在仓库根目录 pronunciation.json（生僻字→同音常用字、"-"→删除等），
 # 只改 TTS 输入文本，不影响标注与展示；文件缺失时用内置兜底
-_DEFAULTS = {"塚": "肿", "-": ""}
+_DEFAULTS = {"塚": "肿", "-": "", "bitch": "碧池"}
 _CONFIG = Path(__file__).resolve().parents[2] / "pronunciation.json"
 
 

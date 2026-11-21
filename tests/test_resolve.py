@@ -15,7 +15,8 @@ def store(tmp_path):
         Character(name="桐人", gender="男"),
         Character(name="亚丝娜", gender="女"),
         Character(name="旁白", role="special"),
-        Character(name="路人", role="special"),
+        Character(name="男路人", role="special"),
+        Character(name="女路人", role="special"),
     ])
     s.book_id = bid
     yield s
@@ -31,7 +32,8 @@ def test_mimo_gender_defaults(store):
     assert voices["桐人"].voice_id == "苏打"
     assert voices["亚丝娜"].voice_id == "冰糖"
     assert voices["旁白"].voice_id == "白桦"
-    assert voices["路人"].voice_id == "苏打"
+    assert voices["男路人"].voice_id == "苏打"
+    assert voices["女路人"].voice_id == "冰糖"
     assert warnings == []
 
 

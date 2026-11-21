@@ -70,6 +70,36 @@ class Store:
             self._conn.execute("ALTER TABLE voice_assets ADD COLUMN ref_text TEXT DEFAULT ''")
         except sqlite3.OperationalError:
             pass
+        # 首次人工修改时快照引擎原始判定，供金标评测度量引擎准确率/校准阈值
+        for col, typ in (
+            ("orig_speaker", "TEXT"), ("orig_source", "TEXT"),
+            ("orig_confidence", "REAL"), ("orig_needs_review", "INTEGER"),
+        ):
+            try:
+                self._conn.execute(f"ALTER TABLE segments ADD COLUMN {col} {typ}")
+            except sqlite3.OperationalError:
+                pass
+        # 路人已拆分为男/女路人：旧库自动迁移，原"路人"段默认男路人，复核时可改女路人
+        if self._conn.execute(
+            "SELECT 1 FROM characters WHERE name='路人' LIMIT 1"
+        ).fetchone():
+            self._conn.execute(
+                "UPDATE characters SET name='男路人', gender='男' WHERE name='路人'"
+            )
+            self._conn.execute(
+                "UPDATE segments SET speaker='男路人' WHERE speaker='路人'"
+            )
+        for (bid,) in self._conn.execute(
+            "SELECT DISTINCT book_id FROM characters WHERE name='男路人'"
+        ).fetchall():
+            if not self._conn.execute(
+                "SELECT 1 FROM characters WHERE book_id=? AND name='女路人'", (bid,)
+            ).fetchone():
+                self._conn.execute(
+                    "INSERT INTO characters(book_id, name, gender, role) VALUES(?,?,?,?)",
+                    (bid, "女路人", "女", "special"),
+                )
+        self._conn.commit()
 
     def close(self) -> None:
         self._conn.close()
@@ -140,6 +170,14 @@ class Store:
     def save_segments(
         self, book_id: int, chapter_idx: int, segments: list[Segment]
     ) -> None:
+        # 人工修正/确认过的段按文本匹配保留，重新标注不覆盖金标
+        preserved = self._conn.execute(
+            """SELECT kind, text, speaker, confidence, source, instruct, needs_review,
+                      orig_speaker, orig_source, orig_confidence, orig_needs_review
+               FROM segments
+               WHERE book_id=? AND chapter_idx=? AND source IN ('manual','confirmed')""",
+            (book_id, chapter_idx),
+        ).fetchall()
         self._conn.execute(
             "DELETE FROM segments WHERE book_id=? AND chapter_idx=?",
             (book_id, chapter_idx),
@@ -156,6 +194,28 @@ class Store:
                 for s in segments
             ],
         )
+        if preserved:
+            pool: dict[tuple[str, str], list] = {}
+            for row in preserved:
+                pool.setdefault((row["kind"], row["text"]), []).append(row)
+            for s in segments:
+                matches = pool.get((s.kind, s.text))
+                if not matches:
+                    continue
+                row = matches.pop(0)
+                self._conn.execute(
+                    """UPDATE segments
+                       SET speaker=?, confidence=?, source=?, instruct=?, needs_review=?,
+                           orig_speaker=?, orig_source=?, orig_confidence=?, orig_needs_review=?
+                       WHERE book_id=? AND chapter_idx=? AND idx=?""",
+                    (
+                        row["speaker"], row["confidence"], row["source"],
+                        row["instruct"], row["needs_review"],
+                        row["orig_speaker"], row["orig_source"],
+                        row["orig_confidence"], row["orig_needs_review"],
+                        book_id, chapter_idx, s.index,
+                    ),
+                )
         self._conn.commit()
 
     def list_segments(self, book_id: int, chapter_idx: int | None = None) -> list[dict]:
@@ -182,9 +242,27 @@ class Store:
     ) -> bool:
         cur = self._conn.execute(
             """UPDATE segments
-               SET speaker=?, confidence=1.0, source='manual', needs_review=0
+               SET speaker=?, confidence=1.0, source='manual', needs_review=0,
+                   orig_speaker=COALESCE(orig_speaker, speaker),
+                   orig_source=COALESCE(orig_source, source),
+                   orig_confidence=COALESCE(orig_confidence, confidence),
+                   orig_needs_review=COALESCE(orig_needs_review, needs_review)
                WHERE book_id=? AND chapter_idx=? AND idx=?""",
             (speaker, book_id, chapter_idx, idx),
+        )
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def confirm_segment(self, book_id: int, chapter_idx: int, idx: int) -> bool:
+        cur = self._conn.execute(
+            """UPDATE segments
+               SET confidence=1.0, source='confirmed', needs_review=0,
+                   orig_speaker=COALESCE(orig_speaker, speaker),
+                   orig_source=COALESCE(orig_source, source),
+                   orig_confidence=COALESCE(orig_confidence, confidence),
+                   orig_needs_review=COALESCE(orig_needs_review, needs_review)
+               WHERE book_id=? AND chapter_idx=? AND idx=?""",
+            (book_id, chapter_idx, idx),
         )
         self._conn.commit()
         return cur.rowcount > 0

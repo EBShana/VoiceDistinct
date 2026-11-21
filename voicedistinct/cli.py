@@ -59,9 +59,14 @@ def _cmd_characters(args) -> int:
         client.close()
     store.save_characters(
         book_id,
-        [*roster, Character(name="旁白", role="special"), Character(name="路人", role="special")],
+        [
+            *roster,
+            Character(name="旁白", role="special"),
+            Character(name="男路人", gender="男", role="special"),
+            Character(name="女路人", gender="女", role="special"),
+        ],
     )
-    print(f"《{book.title}》角色表（{len(roster)} 个角色 + 旁白/路人）")
+    print(f"《{book.title}》角色表（{len(roster)} 个角色 + 旁白/男路人/女路人）")
     for c in roster:
         aliases = f"（{'/'.join(c.aliases)}）" if c.aliases else ""
         print(f"  {c.name}{aliases}  {c.gender}  {c.role}  首见于第{c.first_chapter + 1}章")
@@ -73,6 +78,21 @@ def _cmd_characters(args) -> int:
     )
     store.close()
     return 0
+
+
+def _gold_examples(segments: list[dict], limit: int = 20) -> list[dict]:
+    by_speaker: dict[str, list[dict]] = {}
+    for s in segments:
+        if s["kind"] == "dialogue" and s["source"] in ("manual", "confirmed"):
+            by_speaker.setdefault(s["speaker"], []).append(s)
+    examples: list[dict] = []
+    pools = [list(v) for v in by_speaker.values()]
+    while len(examples) < limit and any(pools):
+        for pool in pools:
+            if pool and len(examples) < limit:
+                s = pool.pop(0)
+                examples.append({"text": s["text"], "speaker": s["speaker"]})
+    return examples
 
 
 def _cmd_annotate(args) -> int:
@@ -105,10 +125,16 @@ def _cmd_annotate(args) -> int:
         settings.llm_base_url, settings.llm_api_key, settings.llm_model,
         thinking=settings.llm_thinking,
     )
+    examples = _gold_examples(store.list_segments(book_id))
+    if examples:
+        print(f"金标 few-shot：{len(examples)} 句已确认对话注入提示词")
     all_segments = []
     try:
         for ch in chapters:
-            segments = annotate_chapter(client, ch.text, characters)
+            segments = annotate_chapter(
+                client, ch.text, characters,
+                examples=examples, review_threshold=settings.review_threshold,
+            )
             store.save_segments(book_id, ch.index, segments)
             all_segments.extend(
                 {**_segment_dict(s), "chapter": ch.index, "chapter_title": ch.title}
@@ -168,7 +194,7 @@ def _cmd_synth(args) -> int:
         print(f"⚠ {w}")
     unmapped = [
         n for n, v in voices.items()
-        if v.kind == "preset" and n not in ("旁白", "路人")
+        if v.kind == "preset" and n not in ("旁白", "男路人", "女路人")
     ]
     if unmapped:
         print(f"提示：{'、'.join(unmapped)} 使用默认音色（voices assign 可定制）")
@@ -305,6 +331,19 @@ def _cmd_evaluate(args) -> int:
     print("按章节：")
     for ch, g in sorted(report["per_chapter"].items()):
         print(f"  第{ch}章    {g['correct']}/{g['total']} = {g['accuracy']:.1%}")
+    if report["per_band"]:
+        print("按置信度区间（引擎原始判定）：")
+        for band, g in report["per_band"].items():
+            print(f"  {band}  {g['correct']}/{g['total']} = {g['accuracy']:.1%}")
+    ts = report["threshold_suggestion"]
+    if ts:
+        print(
+            f"阈值建议：REVIEW_THRESHOLD={ts['threshold']}"
+            f"（错误召回 {ts['recall']:.0%} · 需复核 {ts['flagged']} 句 · "
+            f"精确率 {ts['precision']:.0%}）"
+        )
+    else:
+        print("阈值建议：金标内未发现引擎错误，维持当前阈值")
     rv = report["review"]
     print(
         f"复核队列：标记 {rv['flagged']} 句，实际错误 {rv['wrong']} 句，"
@@ -313,9 +352,12 @@ def _cmd_evaluate(args) -> int:
     if report["errors"]:
         print("错误明细：")
         for e in report["errors"]:
+            fixed = (
+                f"，已修正为 {e['current']}" if e["current"] != e["actual"] else ""
+            )
             print(
                 f"  [第{e['chapter']}章] {e['text']}  期望={e['expected']} "
-                f"实际={e['actual']}（{e['source']} {e['confidence']:.2f}）"
+                f"实际={e['actual']}（{e['source']} {e['confidence']:.2f}{fixed}）"
             )
     for u in report["unmatched"]:
         print(f"  ⚠ 未匹配：[第{u['chapter']}章] {u['text']}")
@@ -335,22 +377,191 @@ def _cmd_review(args) -> int:
     if book_id is None:
         raise SystemExit(f"书籍未导入：{args.path}（先运行 characters 命令）")
     segments = store.list_segments(book_id)
-    store.close()
     pending = [
         s for s in segments
         if s["kind"] == "dialogue" and s["needs_review"]
         and (args.chapter is None or s["chapter_idx"] == args.chapter - 1)
     ]
     if not pending:
+        store.close()
         print("没有待复核的对话段")
         return 0
-    print(f"待复核 {len(pending)} 句：")
-    for s in pending:
-        print(
-            f"  [第{s['chapter_idx'] + 1}章 段{s['index']}] "
-            f"{s['speaker']}（{s['source']} {s['confidence']:.2f}）：{s['text']}"
-        )
-    print(f"修正：voicedistinct fix {args.path} <章> <段> <角色>")
+    if not args.interactive:
+        store.close()
+        print(f"待复核 {len(pending)} 句：")
+        for s in pending:
+            print(
+                f"  [第{s['chapter_idx'] + 1}章 段{s['index']}] "
+                f"{s['speaker']}（{s['source']} {s['confidence']:.2f}）：{s['text']}"
+            )
+        print(f"修正：voicedistinct fix {args.path} <章> <段> <角色>")
+        print(f"交互复核：voicedistinct review {args.path} -i")
+        return 0
+
+    characters = store.list_characters(book_id)
+    names = "、".join(c["name"] for c in characters)
+    positions = {(s["chapter_idx"], s["index"]): i for i, s in enumerate(segments)}
+
+    def context(s: dict, offset: int) -> str:
+        i = positions[(s["chapter_idx"], s["index"])] + offset
+        if 0 <= i < len(segments) and segments[i]["chapter_idx"] == s["chapter_idx"]:
+            return segments[i]["text"].replace("\n", " ")
+        return ""
+
+    confirmed = fixed = skipped = 0
+    print(f"交互复核 {len(pending)} 句：回车=确认正确，输入角色名=修正，s=跳过，q=退出")
+    print(f"可用角色：{names}")
+    try:
+        for s in pending:
+            print(
+                f"\n[第{s['chapter_idx'] + 1}章 段{s['index']}] "
+                f"当前={s['speaker']}（{s['source']} {s['confidence']:.2f}）"
+            )
+            prev, nxt = context(s, -1), context(s, 1)
+            if prev:
+                print(f"  上文：{prev}")
+            print(f"  台词：{s['text']}")
+            if nxt:
+                print(f"  下文：{nxt}")
+            try:
+                ans = input("确认/角色名/s/q> ").strip()
+            except EOFError:
+                ans = "q"
+            while ans not in ("", "s", "q"):
+                target = next(
+                    (c for c in characters
+                     if c["name"] == ans or ans in c["aliases"]),
+                    None,
+                )
+                if target is not None:
+                    break
+                print(f"  角色不存在：{ans}（可用：{names}），请重新输入")
+                try:
+                    ans = input("确认/角色名/s/q> ").strip()
+                except EOFError:
+                    ans = "q"
+            if ans == "q":
+                break
+            if ans == "s":
+                skipped += 1
+                continue
+            if ans == "":
+                store.confirm_segment(book_id, s["chapter_idx"], s["index"])
+                confirmed += 1
+                continue
+            store.fix_segment_speaker(book_id, s["chapter_idx"], s["index"], target["name"])
+            fixed += 1
+    except KeyboardInterrupt:
+        pass
+    finally:
+        store.close()
+    print(f"\n本次复核：确认 {confirmed} · 修正 {fixed} · 跳过 {skipped}")
+    print("导出金标：voicedistinct gold export <书路径>")
+    return 0
+
+
+def _cmd_confirm(args) -> int:
+    settings = Settings.from_env()
+    store = _open_store(settings)
+    book_id = store.get_book_id(str(Path(args.path).resolve()))
+    if book_id is None:
+        raise SystemExit(f"书籍未导入：{args.path}（先运行 characters 命令）")
+    ok = 0
+    for idx in args.index:
+        if store.confirm_segment(book_id, args.chapter - 1, idx):
+            ok += 1
+        else:
+            print(f"⚠ 段不存在：第{args.chapter}章 段{idx}")
+    store.close()
+    print(f"已确认 {ok} 段为正确（gold export 可导出为金标）")
+    return 0 if ok else 1
+
+
+def _cmd_gold(args) -> int:
+    import re
+
+    from .evaluation import _norm
+
+    settings = Settings.from_env()
+    book = load_book(args.path)
+    store = _open_store(settings)
+    book_id = store.get_book_id(str(Path(args.path).resolve()))
+    if book_id is None:
+        raise SystemExit(f"书籍未导入：{args.path}（先运行 characters 命令）")
+    try:
+        if args.gold_command == "export":
+            segments = store.list_segments(book_id)
+            by_chapter: dict[int, list[dict]] = {}
+            for s in segments:
+                if (
+                    s["kind"] == "dialogue"
+                    and s["source"] in ("manual", "confirmed")
+                    and (args.chapter is None or s["chapter_idx"] == args.chapter - 1)
+                ):
+                    by_chapter.setdefault(s["chapter_idx"], []).append(
+                        {"text": s["text"], "speaker": s["speaker"]}
+                    )
+            gold = {
+                "chapters": [
+                    {"chapter": idx + 1, "lines": lines}
+                    for idx, lines in sorted(by_chapter.items())
+                ]
+            }
+            safe_title = re.sub(r'[\\/:*?"<>|]', "_", book.title)
+            out = Path(args.out) if args.out else (
+                settings.data_dir / "gold" / f"{safe_title}.json"
+            )
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(
+                json.dumps(gold, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            total = sum(len(lines) for lines in by_chapter.values())
+            print(f"已导出金标：{out}（{len(by_chapter)} 章 · {total} 句）")
+        elif args.gold_command == "list":
+            segments = store.list_segments(book_id)
+            done = [
+                s for s in segments
+                if s["kind"] == "dialogue" and s["source"] in ("manual", "confirmed")
+                and (args.chapter is None or s["chapter_idx"] == args.chapter - 1)
+            ]
+            if not done:
+                print("（暂无已标记的金标）")
+            for s in done:
+                mark = "修正" if s["source"] == "manual" else "确认"
+                text = s["text"].replace("\n", " ")
+                print(
+                    f"  [第{s['chapter_idx'] + 1}章 段{s['index']}] "
+                    f"{s['speaker']}（{mark}）：{text}"
+                )
+            print(f"共 {len(done)} 句；改错：voicedistinct fix <书> <章> <段> <角色>")
+        else:
+            gold = json.loads(Path(args.gold).read_text(encoding="utf-8"))
+            segments = store.list_segments(book_id)
+            pool: dict[tuple[int, str], list[dict]] = {}
+            for s in segments:
+                if s["kind"] == "dialogue":
+                    pool.setdefault(
+                        (s["chapter_idx"], _norm(s["text"])), []
+                    ).append(s)
+            applied = 0
+            unmatched = []
+            for gch in gold.get("chapters", []):
+                ch_idx = gch["chapter"] - 1
+                for line in gch.get("lines", []):
+                    candidates = pool.get((ch_idx, _norm(line["text"])))
+                    if not candidates:
+                        unmatched.append(f"[第{gch['chapter']}章] {line['text']}")
+                        continue
+                    seg = candidates.pop(0)
+                    store.fix_segment_speaker(
+                        book_id, ch_idx, seg["index"], line["speaker"]
+                    )
+                    applied += 1
+            print(f"已应用金标：{applied} 句写入为人工修正")
+            for u in unmatched:
+                print(f"  ⚠ 未匹配：{u}")
+    finally:
+        store.close()
     return 0
 
 
@@ -577,6 +788,26 @@ def main(argv: list[str] | None = None) -> int:
     p_review = sub.add_parser("review", help="列出待复核的对话段")
     p_review.add_argument("path", help="EPUB / TXT / MD 文件路径")
     p_review.add_argument("--chapter", type=int, metavar="N", help="只看第 N 章（1 起）")
+    p_review.add_argument("-i", "--interactive", action="store_true",
+                          help="逐句交互复核：回车确认 / 输入角色名修正 / s 跳过 / q 退出")
+
+    p_confirm = sub.add_parser("confirm", help="确认若干段说话人正确（沉淀为金标）")
+    p_confirm.add_argument("path", help="EPUB / TXT / MD 文件路径")
+    p_confirm.add_argument("chapter", type=int, help="章号（1 起）")
+    p_confirm.add_argument("index", type=int, nargs="+", help="段号（可多个，review 命令中显示）")
+
+    p_gold = sub.add_parser("gold", help="金标集导出 / 应用")
+    gsub = p_gold.add_subparsers(dest="gold_command", required=True)
+    g_export = gsub.add_parser("export", help="导出人工确认/修正的对话段为金标 JSON")
+    g_export.add_argument("path", help="EPUB / TXT / MD 文件路径")
+    g_export.add_argument("--out", metavar="FILE", help="输出路径（默认 data/gold/<书名>.json）")
+    g_export.add_argument("--chapter", type=int, metavar="N", help="只导出第 N 章（1 起）")
+    g_list = gsub.add_parser("list", help="查看已标记的金标（确认+修正）")
+    g_list.add_argument("path", help="EPUB / TXT / MD 文件路径")
+    g_list.add_argument("--chapter", type=int, metavar="N", help="只看第 N 章（1 起）")
+    g_apply = gsub.add_parser("apply", help="将金标 JSON 写回为人工修正")
+    g_apply.add_argument("path", help="EPUB / TXT / MD 文件路径")
+    g_apply.add_argument("--gold", required=True, metavar="FILE", help="金标 JSON 文件")
 
     p_fix = sub.add_parser("fix", help="人工修正某段说话人")
     p_fix.add_argument("path", help="EPUB / TXT / MD 文件路径")
@@ -618,6 +849,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_evaluate(args)
     if args.command == "review":
         return _cmd_review(args)
+    if args.command == "confirm":
+        return _cmd_confirm(args)
+    if args.command == "gold":
+        return _cmd_gold(args)
     if args.command == "fix":
         return _cmd_fix(args)
     if args.command == "voices":

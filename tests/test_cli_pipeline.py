@@ -27,11 +27,13 @@ def _wav_bytes():
 class FakeLLM:
     def __init__(self):
         self.calls = []
+        self.users = []
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
 
     def chat_json(self, system, user, **kw):
         self.calls.append(system)
+        self.users.append(user)
         if "导演" in system:
             return {"lines": []}
         return {"characters": [
@@ -97,7 +99,7 @@ def test_run_end_to_end(pipeline):
     book_id = store.get_book_id(str(book.resolve()))
     assert book_id is not None
     names = {c["name"] for c in store.list_characters(book_id)}
-    assert {"桐人", "亚丝娜", "旁白", "路人"} <= names
+    assert {"桐人", "亚丝娜", "旁白", "男路人", "女路人"} <= names
     segs = store.list_segments(book_id)
     assert len(segs) == 3
     assert segs[1]["speaker"] == "桐人"
