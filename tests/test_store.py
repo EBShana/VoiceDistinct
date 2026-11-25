@@ -1,3 +1,5 @@
+import sqlite3
+
 import pytest
 
 from voicedistinct.models import Book, Chapter, Character, Segment
@@ -18,6 +20,30 @@ def test_book_upsert(store):
         Book("/x.epub", "书改", "作者", [Chapter(0, "第一章", "新正文")])
     )
     assert bid2 == bid
+
+
+def test_book_upsert_id_stable_after_other_books(store):
+    b1 = store.add_book(Book("/a.epub", "A", None, []))
+    store.add_book(Book("/b.epub", "B", None, []))
+    assert store.add_book(Book("/a.epub", "A改", None, [])) == b1
+
+
+def test_voice_asset_upsert_id_stable_after_other_assets(store):
+    a1 = store.add_voice_asset("v1", "preset", provider_voice_id="1")
+    store.add_voice_asset("v2", "preset", provider_voice_id="2")
+    assert store.add_voice_asset("v1", "preset", provider_voice_id="3") == a1
+
+
+def test_context_manager_closes(tmp_path):
+    with Store(tmp_path / "cm.db") as s:
+        s.add_book(Book("/x", "t", None, []))
+    with pytest.raises(sqlite3.ProgrammingError):
+        s.get_book_id("/x")
+
+
+def test_pragmas_enabled(store):
+    assert store._conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    assert store._conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
 
 
 def test_characters_save_list_assign(store):

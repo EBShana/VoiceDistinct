@@ -153,3 +153,97 @@ def test_unmatched_segment_counted(fixture):
     assert stats["unmatched"] == 1
     assert stats["matched"] == 4
     assert out.exists()
+
+
+_OPF2 = """<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="pub-id">
+<metadata>
+<dc:identifier id="pub-id" xmlns:dc="http://purl.org/dc/elements/1.1/">urn:uuid:x</dc:identifier>
+<dc:title xmlns:dc="http://purl.org/dc/elements/1.1/">测试书</dc:title>
+<dc:language xmlns:dc="http://purl.org/dc/elements/1.1/">zh</dc:language>
+<meta name="cover" content="cover"/>
+</metadata>
+<manifest>
+<item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>
+<item id="cover" href="cover.jpg" media-type="image/jpeg"/>
+<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+</manifest>
+<spine toc="ncx"><itemref idref="ch1"/></spine>
+</package>
+"""
+
+_NCX = """<?xml version="1.0" encoding="utf-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+<navMap><navPoint id="n1"><navLabel><text>第一章 相遇</text></navLabel>
+<content src="Text/ch1.xhtml"/></navPoint></navMap>
+</ncx>
+"""
+
+
+def test_epub2_upgraded_to_epub3(tmp_path):
+    src = tmp_path / "original2.epub"
+    with zipfile.ZipFile(src, "w") as z:
+        z.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        z.writestr("META-INF/container.xml", _CONTAINER)
+        z.writestr("OEBPS/content.opf", _OPF2)
+        z.writestr("OEBPS/toc.ncx", _NCX)
+        z.writestr("OEBPS/Text/ch1.xhtml", _CH1)
+        z.writestr("OEBPS/cover.jpg", b"fake-jpeg-bytes")
+    mp3 = tmp_path / "ch.mp3"
+    mp3.write_bytes(b"fake-mp3")
+    srt = tmp_path / "ch.srt"
+    srt.write_text(_SRT, encoding="utf-8")
+    ch = AugChapter("第一章 相遇", mp3, srt, ["OEBPS/Text/ch1.xhtml"], _segments())
+    out = tmp_path / "aug.epub"
+    augment_epub3(src, [ch], out)
+    with zipfile.ZipFile(out) as z:
+        opf = ET.fromstring(z.read("OEBPS/content.opf"))
+        assert opf.get("version") == "3.0"
+        metas = opf.findall("opf:metadata/opf:meta", NS_OPF)
+        assert any(m.get("property") == "dcterms:modified" and m.text for m in metas)
+        assert not any(m.get("name") == "cover" for m in metas)
+        items = {i.get("id"): i for i in opf.findall("opf:manifest/opf:item", NS_OPF)}
+        assert items["cover"].get("properties") == "cover-image"
+        assert items["vd-nav"].get("properties") == "nav"
+        nav = z.read("OEBPS/vd-nav.xhtml").decode("utf-8")
+        assert "第一章 相遇" in nav
+        assert 'href="Text/ch1.xhtml"' in nav
+        assert z.getinfo("OEBPS/vd-audio/ch001.mp3").compress_type == zipfile.ZIP_STORED
+
+
+def test_cross_element_segment_audio_once(tmp_path):
+    doc = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>t</title></head>'
+        "<body><p>前半句，</p><p>后半句。</p></body></html>"
+    )
+    src = tmp_path / "original.epub"
+    with zipfile.ZipFile(src, "w") as z:
+        z.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        z.writestr("META-INF/container.xml", _CONTAINER)
+        z.writestr("OEBPS/content.opf", _OPF)
+        z.writestr("OEBPS/Text/ch1.xhtml", doc)
+    mp3 = tmp_path / "ch.mp3"
+    mp3.write_bytes(b"fake-mp3")
+    srt = tmp_path / "ch.srt"
+    srt.write_text("1\n00:00:00,000 --> 00:00:02,000\n桐人：前半句，后半句。\n", encoding="utf-8")
+    ch = AugChapter(
+        "章", mp3, srt, ["OEBPS/Text/ch1.xhtml"],
+        [{"index": 0, "kind": "dialogue", "text": "前半句，后半句。",
+          "speaker": "桐人", "instruct": ""}],
+    )
+    out = tmp_path / "aug.epub"
+    stats = augment_epub3(src, [ch], out)
+    assert stats["matched"] == 1
+    with zipfile.ZipFile(out) as z:
+        smil = ET.fromstring(z.read("OEBPS/vd-overlays/ch001.smil"))
+    pars = smil.findall(".//s:par", NS_SMIL)
+    assert len(pars) == 2
+    assert pars[0].find("s:audio", NS_SMIL) is not None
+    assert pars[1].find("s:audio", NS_SMIL) is None
+
+
+def test_attr_escapes_xml():
+    from voicedistinct.publish.overlay import _attr
+
+    assert _attr('a&b"c') == "a&amp;b&quot;c"

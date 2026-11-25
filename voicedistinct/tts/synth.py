@@ -111,9 +111,20 @@ def synth_chapter(
         except Exception as exc:
             return seg, wav_path, False, str(exc)
 
+    # 同文本同音色的段共享缓存路径：只合成一次，其余段复用结果
+    unique: dict[Path, tuple] = {}
+    for job in jobs:
+        unique.setdefault(job[3], job)
+
     done = 0
+    seen: set[Path] = set()
     with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
-        for seg, wav_path, cached, error in pool.map(run, jobs):
+        futures = {p: pool.submit(run, j) for p, j in unique.items()}
+        for seg, _, _, wav_path in jobs:
+            _, _, cached, error = futures[wav_path].result()
+            if wav_path in seen:
+                cached = True
+            seen.add(wav_path)
             with lock:
                 done += 1
                 if error:

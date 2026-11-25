@@ -41,11 +41,11 @@ class Settings:
             qwen_tts_endpoint=os.getenv("QWEN_TTS_ENDPOINT", ""),
             qwen_tts_model=os.getenv("QWEN_TTS_MODEL", "Qwen/Qwen3-TTS-12Hz-1.7B-Base"),
             qwen_api_key=os.getenv("QWEN_API_KEY", ""),
-            tts_concurrency=int(os.getenv("TTS_CONCURRENCY", "3")),
+            tts_concurrency=int(os.getenv("TTS_CONCURRENCY") or "3"),
             narrator_voice=os.getenv("NARRATOR_VOICE", ""),
             data_dir=Path(os.getenv("DATA_DIR", "./data")),
             llm_thinking=os.getenv("LLM_THINKING", ""),
-            review_threshold=float(os.getenv("REVIEW_THRESHOLD", "0.8")),
+            review_threshold=float(os.getenv("REVIEW_THRESHOLD") or "0.8"),
         )
 
     def require_llm_key(self) -> None:

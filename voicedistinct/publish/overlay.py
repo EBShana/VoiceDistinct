@@ -3,6 +3,7 @@ import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from xml.sax.saxutils import escape as _xml_escape
 
 from lxml import etree
 
@@ -97,6 +98,73 @@ def _resolve(opf_dir: str, href: str) -> str:
     return posixpath.normpath(posixpath.join(opf_dir, href))
 
 
+def _attr(s: str) -> str:
+    return _xml_escape(s, {'"': "&quot;"})
+
+
+def _ensure_nav(opf, manifest, opf_dir, zin, new_files) -> None:
+    """EPUB3 必需 nav 文档；EPUB2 原书从 NCX 目录生成（spine 兜底）。"""
+    for item in manifest:
+        if _local(item) == "item" and "nav" in (item.get("properties") or "").split():
+            return
+    entries: list[tuple[str, str]] = []
+    ncx = next(
+        (it for it in manifest if _local(it) == "item"
+         and it.get("media-type") == "application/x-dtbncx+xml"),
+        None,
+    )
+    if ncx is not None and ncx.get("href"):
+        ncx_zip = _resolve(opf_dir, ncx.get("href"))
+        try:
+            tree = etree.fromstring(zin.read(ncx_zip), _PARSER)
+        except KeyError:
+            tree = None
+        if tree is not None:
+            ncx_dir = posixpath.dirname(ncx_zip)
+            for np in tree.iter():
+                if _local(np) != "navPoint":
+                    continue
+                src = next(
+                    (c.get("src") for c in np.iter() if _local(c) == "content"), None
+                )
+                if not src:
+                    continue
+                label = next(
+                    (t.text or "" for t in np.iter() if _local(t) == "text"), ""
+                )
+                href = posixpath.relpath(_resolve(ncx_dir, src), opf_dir)
+                entries.append((label.strip() or href, href))
+    if not entries:
+        by_id = {it.get("id"): it for it in manifest if _local(it) == "item"}
+        spine = opf.find(f"{{{_OPF}}}spine")
+        if spine is not None:
+            for ref in spine:
+                it = by_id.get(ref.get("idref"))
+                if it is not None and it.get("href"):
+                    entries.append((it.get("href"), it.get("href")))
+    if not entries:
+        return
+    items = "\n".join(
+        f'<li><a href="{_attr(href)}">{_xml_escape(label)}</a></li>'
+        for label, href in entries
+    )
+    nav = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<html xmlns="http://www.w3.org/1999/xhtml" '
+        'xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="zh">\n'
+        "<head><title>目录</title></head>\n"
+        '<body><nav epub:type="toc" id="toc"><h1>目录</h1><ol>\n'
+        + items
+        + "\n</ol></nav></body>\n</html>\n"
+    )
+    new_files[posixpath.join(opf_dir, "vd-nav.xhtml")] = nav.encode("utf-8")
+    item = etree.SubElement(manifest, f"{{{_OPF}}}item")
+    item.set("id", "vd-nav")
+    item.set("href", "vd-nav.xhtml")
+    item.set("media-type", "application/xhtml+xml")
+    item.set("properties", "nav")
+
+
 def augment_epub3(
     original: Path,
     chapters: list[AugChapter],
@@ -107,7 +175,11 @@ def augment_epub3(
     """在原 EPUB 上注入音频+SMIL，保留封面/插图/样式。返回统计信息。"""
     if not chapters:
         raise ValueError("没有可注入的章节")
-    zin = zipfile.ZipFile(original)
+    with zipfile.ZipFile(original) as zin:
+        return _augment(zin, chapters, out_path, pronunciation)
+
+
+def _augment(zin, chapters, out_path, pronunciation) -> dict:
     opf_zip_path = _opf_path(zin)
     opf_dir = posixpath.dirname(opf_zip_path)
     opf = etree.fromstring(zin.read(opf_zip_path), _PARSER)
@@ -117,6 +189,17 @@ def augment_epub3(
     for item in manifest:
         if _local(item) == "item" and item.get("href"):
             items_by_zip[_resolve(opf_dir, item.get("href"))] = item
+
+    # 原书可能是 EPUB2：必须升级 3.0，否则 media-overlay 属性构成非法混合体
+    opf.set("version", "3.0")
+    for meta in list(metadata):
+        if _local(meta) == "meta" and meta.get("name") == "cover":
+            for item in manifest:
+                if _local(item) == "item" and item.get("id") == meta.get("content"):
+                    props = (item.get("properties") or "").split()
+                    if "cover-image" not in props:
+                        item.set("properties", " ".join(props + ["cover-image"]))
+            metadata.remove(meta)
 
     modified: dict[str, bytes] = {}
     new_files: dict[str, bytes] = {}
@@ -168,19 +251,20 @@ def augment_epub3(
                 end = idx + len(needle)
                 targets = [el for el, _, s, e in entries if s < end and e > idx]
                 pos = end
-            for el in targets:
+            for ti, el in enumerate(targets):
                 id_counter += 1
-                frag = _ensure_id(el, id_counter)
+                frag = _attr(_ensure_id(el, id_counter))
                 doc = next(d for e, d, _, _ in entries if e is el)
-                href = posixpath.relpath(doc, smil_dir)
-                pars.append(
-                    f'<par id="p{len(pars)}">\n'
-                    f'<text src="{href}#{frag}"/>\n'
-                    f'<audio src="{posixpath.relpath(audio_zip, smil_dir)}" '
-                    f'clipBegin="{_clock(srt.start_ms)}" clipEnd="{_clock(srt.end_ms)}"/>\n'
-                    f"</par>"
-                )
-                matched += 1
+                href = _attr(posixpath.relpath(doc, smil_dir))
+                par = f'<par id="p{len(pars)}">\n<text src="{href}#{frag}"/>\n'
+                if ti == 0:
+                    par += (
+                        f'<audio src="{_attr(posixpath.relpath(audio_zip, smil_dir))}" '
+                        f'clipBegin="{_clock(srt.start_ms)}" clipEnd="{_clock(srt.end_ms)}"/>\n'
+                    )
+                # 跨元素长句音频只播一次，其余元素仅文本高亮，避免重复播放
+                pars.append(par + "</par>")
+            matched += 1
         if not pars:
             raise ValueError(f"「{ch.title}」没有任何段能对齐到原文")
         first_doc = ch.docs[0]
@@ -190,7 +274,7 @@ def augment_epub3(
         smil = (
             '<?xml version="1.0" encoding="utf-8"?>\n'
             f'<smil xmlns="{_SMIL_NS}" version="3.0" xmlns:epub="{_EPUB_NS}">\n'
-            f'<body><seq id="seq{n}" epub:textref="{posixpath.relpath(first_doc, smil_dir)}#{body_id}">\n'
+            f'<body><seq id="seq{n}" epub:textref="{_attr(posixpath.relpath(first_doc, smil_dir))}#{_attr(body_id)}">\n'
             + "\n".join(pars)
             + "\n</seq></body>\n</smil>\n"
         )
@@ -226,9 +310,16 @@ def augment_epub3(
     active_meta = etree.SubElement(metadata, f"{{{_OPF}}}meta")
     active_meta.set("property", "media:active-class")
     active_meta.text = "mo-active"
-    for meta in metadata:
-        if _local(meta) == "meta" and meta.get("property") == "dcterms:modified":
-            meta.text = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    modified_meta = next(
+        (m for m in metadata
+         if _local(m) == "meta" and m.get("property") == "dcterms:modified"),
+        None,
+    )
+    if modified_meta is None:
+        modified_meta = etree.SubElement(metadata, f"{{{_OPF}}}meta")
+        modified_meta.set("property", "dcterms:modified")
+    modified_meta.text = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _ensure_nav(opf, manifest, opf_dir, zin, new_files)
 
     for doc, tree in doc_trees.items():
         head = tree.find(f"{{{_XHTML}}}head")
@@ -250,6 +341,10 @@ def augment_epub3(
                 data = zin.read(info.filename)
             zout.writestr(info, data, compress_type=info.compress_type)
         for name, data in new_files.items():
-            zout.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
-    zin.close()
+            # MP3 不压缩存储，阅读器拖动进度更流畅
+            zout.writestr(
+                name, data,
+                compress_type=zipfile.ZIP_STORED if name.endswith(".mp3")
+                else zipfile.ZIP_DEFLATED,
+            )
     return {"matched": matched, "unmatched": unmatched, "chapters": len(chapters)}

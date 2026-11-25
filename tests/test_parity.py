@@ -35,6 +35,13 @@ def test_consistent_parity_verified():
     assert not any(l.needs_review for l in run)
 
 
+def test_special_speaker_anchor_ignored():
+    # 女路人锚点不参与交替相位，旧代码会 other["女路人"] KeyError
+    run = _run(["A", "B", "女路人", "A"], anchored=(0, 2))
+    verify_runs([run])
+    assert run[2].speaker == "女路人"
+
+
 def test_systematic_flip_auto_corrected():
     run = _run(["A", "A", "B", "A"], anchored=(0,))
     verify_runs([run])
@@ -112,6 +119,16 @@ def test_vocative_skips_anchored_lines():
     run[1].text = "亚丝娜，等等。"
     apply_vocative(run, {"亚丝娜": "亚丝娜", "桐人": "桐人"})
     assert run[1].speaker == "亚丝娜"
+
+
+def test_vocative_exclamation_and_ellipsis():
+    nm = {"亚丝娜": "亚丝娜", "桐人": "桐人"}
+    for text in ("亚丝娜！等等。", "亚丝娜？等等。", "亚丝娜……等等。", "亚丝娜!等等。"):
+        run = _run(["桐人", "亚丝娜"])
+        run[1].text = text
+        apply_vocative(run, nm)
+        assert run[1].speaker == "桐人", text
+        assert run[1].source == "vocative_fix"
 
 
 def test_build_runs_gap_limit():

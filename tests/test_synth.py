@@ -69,6 +69,32 @@ def test_cache_hit_second_run(tmp_path):
     assert b2.calls == []
 
 
+def test_duplicate_segments_synthesized_once(tmp_path):
+    segs = [
+        {"index": i, "kind": "dialogue", "text": "嗯。", "speaker": "桐人", "instruct": ""}
+        for i in range(3)
+    ]
+    b = FakeBackend()
+    out = synth_chapter(b, segs, _voices(), tmp_path / "cache", concurrency=3)
+    assert len(b.calls) == 1
+    assert out.synthesized == 1
+    assert out.cached == 2
+    assert len(out.wav_paths) == 3
+    assert out.wav_paths[0] == out.wav_paths[1] == out.wav_paths[2]
+    assert [s["index"] for s in out.segments] == [0, 1, 2]
+
+
+def test_duplicate_failure_reported_per_segment(tmp_path):
+    segs = [
+        {"index": i, "kind": "dialogue", "text": "嗯。", "speaker": "桐人", "instruct": ""}
+        for i in range(2)
+    ]
+    b = FakeBackend(fail_texts={"嗯。"})
+    out = synth_chapter(b, segs, _voices(), tmp_path / "cache", concurrency=2)
+    assert [i for i, _ in out.failed] == [0, 1]
+    assert len(b.calls) == 1
+
+
 def test_instruct_change_invalidates_cache(tmp_path):
     cache = tmp_path / "cache"
     segs = _segments(1)

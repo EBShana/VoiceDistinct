@@ -63,6 +63,23 @@ def test_gold_apply(pipeline, tmp_path, capsys):
     assert seg["source"] == "manual"
 
 
+def test_gold_apply_rejects_unknown_speaker(pipeline, tmp_path, capsys):
+    book, settings, _, _ = pipeline
+    assert main(["run", str(book)]) == 0
+    gold_file = tmp_path / "gold.json"
+    gold_file.write_text(json.dumps({"chapters": [{"chapter": 1, "lines": [
+        {"text": "你好。", "speaker": "不存在的人"},
+        {"text": "你也好。", "speaker": "亚丝娜"},
+    ]}]}, ensure_ascii=False), encoding="utf-8")
+    assert main(["gold", "apply", str(book), "--gold", str(gold_file)]) == 0
+    out = capsys.readouterr().out
+    assert "1 句写入" in out
+    assert "未知角色" in out
+    segs = _segments(settings, book)
+    assert segs[1]["source"] != "manual"
+    assert segs[2]["speaker"] == "亚丝娜"
+
+
 def test_interactive_review_confirm(pipeline, monkeypatch):
     book, settings, _, _ = pipeline
     assert main(["run", str(book)]) == 0

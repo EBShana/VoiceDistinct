@@ -49,6 +49,13 @@ def test_gold_set_llm_flip_auto_corrected():
     assert "已标注：亚丝娜" in llm.calls[0]
 
 
+def test_llm_narrator_judgment_becomes_narration():
+    llm = FakeLLM([{"i": 1, "speaker": "旁白", "instruct": "平稳朗读"}])
+    segments = annotate_chapter(llm, "他读着信。\n「亲爱的朋友。」\n", CHARS)
+    assert not any(s.kind == "dialogue" for s in segments)
+    assert any(s.kind == "narration" and "亲爱的朋友" in s.text for s in segments)
+
+
 def test_gold_set_llm_correct_gets_parity_boost():
     correct = [
         {"i": i, "speaker": sp, "instruct": "测试"}

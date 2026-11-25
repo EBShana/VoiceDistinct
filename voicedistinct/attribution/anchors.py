@@ -12,7 +12,17 @@ _SPEECH_VERBS = sorted(
     key=len,
     reverse=True,
 )
-_VERB_RE = "|".join(re.escape(v) for v in _SPEECH_VERBS)
+# 单字动词易嵌在名词/非发声动作里：疑问/问题、知道/难道/顺道/道路、小说、答案、名叫/叫做、叹气/叹了口气
+_GUARDED_VERBS = {
+    "道": r"(?<![知难顺])道(?!路)",
+    "问": r"(?<![疑])问(?!题)",
+    "说": r"(?<!小)说",
+    "答": r"答(?!案)",
+    "叹": r"叹(?!了|息|气)",
+    "叫": r"(?<![名])叫(?!做)",
+}
+_VERB_RE = "|".join(_GUARDED_VERBS.get(v, re.escape(v)) for v in _SPEECH_VERBS)
+_NEGATED_RE = re.compile(rf"(?:没|未)(?:有)?(?:{_VERB_RE})")
 _SENT_SPLIT = re.compile(r"[。！？!?\n]")
 # 间隔排除"的"：「老师的回答」是名词短语而非发声标记，「不耐烦地说道」仍合法
 _GAP = r"[^。！？；\n的]{0,15}?"
@@ -35,6 +45,36 @@ def build_name_map(characters: list[Character]) -> dict[str, str]:
 
 def _names_re(name_map: dict[str, str]) -> str:
     return "|".join(re.escape(n) for n in sorted(name_map, key=len, reverse=True))
+
+
+# 名字紧跟介词后是听话人/宾语而非说话人（"对由比滨问道"）；被/让/叫 引出施事不在此列
+_OBJECT_PREPS = set("对向跟和同与朝冲给把将替为帮")
+_OBJECT_MARKERS = ("对着", "朝着", "冲着", "向了")
+# 及物动词后的名字是宾语（"问由比滨"/"瞥了材木座一眼"）；感知动词只认 了/着/过 形态，避免误伤"希望X说"
+_OBJECT_VERBS = sorted(
+    [
+        "询问", "追问", "反问", "责问", "质问", "告诉", "通知", "提醒", "回答",
+        "答复", "回复", "警告", "请求", "责备", "批评", "表扬", "安慰", "鼓励",
+        "命令", "吩咐", "建议", "打断", "拒绝", "邀请",
+        "问", "劝", "求", "请", "催", "逼", "骂", "夸",
+    ],
+    key=len,
+    reverse=True,
+)
+_PERCEPTION_VERBS = ("看", "望", "盯", "瞥", "瞪", "瞧", "瞅")
+
+
+def _is_object(prefix: str) -> bool:
+    if not prefix:
+        return False
+    if prefix[-1] in _OBJECT_PREPS:
+        return True
+    if any(k in prefix for k in _OBJECT_MARKERS):
+        return True
+    for v in _OBJECT_VERBS:
+        if prefix.endswith(v) or prefix.endswith((v + "了", v + "着", v + "过")):
+            return True
+    return any(prefix.endswith(v + s) for v in _PERCEPTION_VERBS for s in ("了", "着", "过"))
 
 
 def _last_sentence(text: str) -> str:
@@ -93,18 +133,24 @@ def detect_anchor(
 
     # 提示语在对话前：取最靠近引号的角色名，避免误匹配远处主语
     for m in reversed(list(re.finditer(names, tail))):
+        if _is_object(tail[: m.start()]):
+            continue
         rest = tail[m.end():]
-        if re.fullmatch(rf"{_GAP}(?:{_VERB_RE}){_TAIL}", rest):
+        if re.fullmatch(rf"{_GAP}(?:{_VERB_RE}){_TAIL}", rest) and not _NEGATED_RE.search(rest):
             return name_map[m.group(0)], "tag_before"
 
     for m in re.finditer(names, head):
+        if _is_object(head[: m.start()]):
+            continue
         rest = head[m.end():]
-        if re.match(rf"{_GAP}(?:{_VERB_RE})", rest):
+        if re.match(rf"{_GAP}(?:{_VERB_RE})", rest) and not _NEGATED_RE.search(rest):
             return name_map[m.group(0)], "tag_after"
 
     for m in reversed(list(re.finditer(r"他|她", tail))):
+        if _is_object(tail[: m.start()]):
+            continue
         rest = tail[m.end():]
-        if re.fullmatch(rf"{_GAP}(?:{_VERB_RE}){_TAIL}", rest):
+        if re.fullmatch(rf"{_GAP}(?:{_VERB_RE}){_TAIL}", rest) and not _NEGATED_RE.search(rest):
             speaker = resolve_pronoun(m.group(0), last_speaker, characters)
             if speaker:
                 return speaker, "beat"

@@ -115,6 +115,11 @@ class LLMClient:
                 self.total_prompt_tokens += result.prompt_tokens
                 self.total_completion_tokens += result.completion_tokens
                 return result
+            except httpx.HTTPStatusError as exc:
+                # 4xx（除 429）是请求本身的问题，重试无意义，直接失败
+                raise LLMError(
+                    f"HTTP {exc.response.status_code}: {exc.response.text[:200]}"
+                ) from exc
             except httpx.HTTPError as exc:
                 last_err = exc
                 time.sleep(min(2**attempt, 8))

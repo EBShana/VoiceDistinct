@@ -65,6 +65,9 @@ class Store:
     def __init__(self, db_path: str | Path):
         self._conn = sqlite3.connect(str(db_path))
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(_SCHEMA)
         try:
             self._conn.execute("ALTER TABLE voice_assets ADD COLUMN ref_text TEXT DEFAULT ''")
@@ -101,16 +104,23 @@ class Store:
                 )
         self._conn.commit()
 
+    def __enter__(self) -> "Store":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
     def close(self) -> None:
         self._conn.close()
 
     def add_book(self, book: Book) -> int:
-        cur = self._conn.execute(
+        self._conn.execute(
             """INSERT INTO books(source_path, title, author) VALUES(?,?,?)
                ON CONFLICT(source_path) DO UPDATE SET title=excluded.title, author=excluded.author""",
             (book.source_path, book.title, book.author),
         )
-        book_id = cur.lastrowid or self._conn.execute(
+        # upsert 命中冲突时 lastrowid 是上一条插入的残留值，必须显式查询
+        book_id = self._conn.execute(
             "SELECT id FROM books WHERE source_path=?", (book.source_path,)
         ).fetchone()["id"]
         self._conn.execute("DELETE FROM chapters WHERE book_id=?", (book_id,))
@@ -277,7 +287,7 @@ class Store:
         ref_text: str = "",
         description: str = "",
     ) -> int:
-        cur = self._conn.execute(
+        self._conn.execute(
             """INSERT INTO voice_assets(name, kind, path, provider_voice_id, ref_text, description)
                VALUES(?,?,?,?,?,?)
                ON CONFLICT(name) DO UPDATE SET kind=excluded.kind, path=excluded.path,
@@ -286,7 +296,9 @@ class Store:
             (name, kind, path, provider_voice_id, ref_text, description),
         )
         self._conn.commit()
-        return cur.lastrowid
+        return self._conn.execute(
+            "SELECT id FROM voice_assets WHERE name=?", (name,)
+        ).fetchone()["id"]
 
     def get_voice_asset(self, name: str) -> dict | None:
         row = self._conn.execute(

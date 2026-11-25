@@ -70,6 +70,20 @@ def test_retry_exhausted(monkeypatch):
         client.chat("s", "u")
 
 
+def test_4xx_fails_fast(monkeypatch):
+    monkeypatch.setattr("voicedistinct.llm.client.time.sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        return httpx.Response(401, text="bad key")
+
+    client = _client(handler, max_retries=3)
+    with pytest.raises(LLMError, match="401"):
+        client.chat("s", "u")
+    assert calls["n"] == 1
+
+
 def test_risk_rejection_retried(monkeypatch):
     monkeypatch.setattr("voicedistinct.llm.client.time.sleep", lambda s: None)
     calls = {"n": 0}

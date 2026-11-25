@@ -188,5 +188,5 @@ def build_epub3(
             n = f"{i + 1:03d}"
             z.writestr(f"EPUB/text/ch{n}.xhtml", _xhtml(i + 1, c.title, entries), zipfile.ZIP_DEFLATED)
             z.writestr(f"EPUB/overlays/ch{n}.smil", _smil(i + 1, entries), zipfile.ZIP_DEFLATED)
-            z.write(c.mp3, f"EPUB/audio/ch{n}.mp3", zipfile.ZIP_DEFLATED)
+            z.write(c.mp3, f"EPUB/audio/ch{n}.mp3", zipfile.ZIP_STORED)
     return out_path

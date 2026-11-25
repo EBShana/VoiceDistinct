@@ -511,6 +511,7 @@ def _cmd_confirm(args) -> int:
 def _cmd_gold(args) -> int:
     import re
 
+    from .attribution.parity import SPECIAL_SPEAKERS
     from .evaluation import _norm
 
     settings = Settings.from_env()
@@ -568,6 +569,14 @@ def _cmd_gold(args) -> int:
         else:
             gold = json.loads(Path(args.gold).read_text(encoding="utf-8"))
             segments = store.list_segments(book_id)
+            characters = store.list_characters(book_id)
+
+            def canonical(name: str) -> str | None:
+                for c in characters:
+                    if c["name"] == name or name in c["aliases"]:
+                        return c["name"]
+                return name if name in SPECIAL_SPEAKERS else None
+
             pool: dict[tuple[int, str], list[dict]] = {}
             for s in segments:
                 if s["kind"] == "dialogue":
@@ -576,21 +585,30 @@ def _cmd_gold(args) -> int:
                     ).append(s)
             applied = 0
             unmatched = []
+            invalid = []
             for gch in gold.get("chapters", []):
                 ch_idx = gch["chapter"] - 1
                 for line in gch.get("lines", []):
+                    speaker = canonical(line["speaker"])
+                    if speaker is None:
+                        invalid.append(
+                            f"[第{gch['chapter']}章] 未知角色「{line['speaker']}」：{line['text']}"
+                        )
+                        continue
                     candidates = pool.get((ch_idx, _norm(line["text"])))
                     if not candidates:
                         unmatched.append(f"[第{gch['chapter']}章] {line['text']}")
                         continue
                     seg = candidates.pop(0)
                     store.fix_segment_speaker(
-                        book_id, ch_idx, seg["index"], line["speaker"]
+                        book_id, ch_idx, seg["index"], speaker
                     )
                     applied += 1
             print(f"已应用金标：{applied} 句写入为人工修正")
             for u in unmatched:
                 print(f"  ⚠ 未匹配：{u}")
+            for u in invalid:
+                print(f"  ⚠ 已跳过：{u}")
     finally:
         store.close()
     return 0

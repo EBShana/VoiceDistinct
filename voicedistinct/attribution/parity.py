@@ -42,7 +42,7 @@ def apply_vocative(run: list[LineState], name_map: dict[str, str]) -> None:
     for line in run:
         if line.anchored or not line.speaker:
             continue
-        m = re.match(rf"^({names})[，,、：:]", line.text)
+        m = re.match(rf"^({names})[，,、：:！!？?…]", line.text)
         if m and name_map[m.group(1)] == line.speaker:
             other = next(s for s in participants if s != line.speaker)
             line.speaker = other
@@ -62,7 +62,8 @@ def _verify_run(run: list[LineState]) -> None:
     a, b = sorted(participants)
     other = {a: b, b: a}
     n = len(run)
-    anchor_idx = [i for i, l in enumerate(run) if l.anchored]
+    # 旁白/路人不参与交替，不能作为相位锚点（否则 other[base] KeyError）
+    anchor_idx = [i for i, l in enumerate(run) if l.anchored and l.speaker in other]
     if not anchor_idx:
         for line in run:
             if line.speaker:

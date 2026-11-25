@@ -156,6 +156,15 @@ def annotate_chapter(
         else:
             s = states[i]
             speaker = s.speaker or "男路人"
+            if speaker == "旁白":
+                # 书信/心声等被 LLM 判为旁白：按旁白合成，避免字幕出现"旁白："前缀
+                segments.append(
+                    Segment(
+                        len(segments), "narration", u.text, "旁白", 1.0,
+                        s.source or "rule", s.instruct or "平稳叙述",
+                    )
+                )
+                continue
             confidence = s.confidence or 0.5
             segments.append(
                 Segment(

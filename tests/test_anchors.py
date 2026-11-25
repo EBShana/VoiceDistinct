@@ -105,3 +105,51 @@ def test_tag_after_ignores_name_as_object():
     assert anchor is None
     anchor = detect_anchor("", "平塚静不耐烦地说道。", nm, None, chars)
     assert anchor == ("平塚静", "tag_after")
+
+
+def test_prepositional_object_not_speaker():
+    # "对/向/跟/和/帮 + 名字" 是听话人，不是说话人
+    assert detect_anchor("", "对着亚丝娜问道。", NAME_MAP, None, CHARS) is None
+    assert detect_anchor("", "向亚丝娜说明。", NAME_MAP, None, CHARS) is None
+    assert detect_anchor("", "在跟桐人说话。", NAME_MAP, None, CHARS) is None
+    assert detect_anchor("", "帮亚丝娜回答。", NAME_MAP, None, CHARS) is None
+    assert detect_anchor("桐人和亚丝娜说道：", "", NAME_MAP, None, CHARS) == ("桐人", "tag_before")
+
+
+def test_transitive_verb_object_not_speaker():
+    assert detect_anchor("", "老师问亚丝娜。", NAME_MAP, None, CHARS) is None
+    assert detect_anchor("雪之下瞥了材木座一眼，厌恶地问道：", "", build_name_map([
+        Character(name="雪之下", gender="女"), Character(name="材木座", gender="男"),
+    ]), None, [
+        Character(name="雪之下", gender="女"), Character(name="材木座", gender="男"),
+    ]) == ("雪之下", "tag_before")
+
+
+def test_perception_object_skips_listener():
+    got = detect_anchor("桐人看着亚丝娜说道：", "", NAME_MAP, None, CHARS)
+    assert got == ("桐人", "tag_before")
+
+
+def test_sigh_is_not_speech():
+    assert detect_anchor("", "亚丝娜轻轻叹了口气。", NAME_MAP, None, CHARS) is None
+    assert detect_anchor("", "亚丝娜叹了口气点了点头。", NAME_MAP, None, CHARS) is None
+
+
+def test_noun_embedded_verb_not_speech():
+    assert detect_anchor("", "亚丝娜发出惊讶疑问。", NAME_MAP, None, CHARS) is None
+    assert detect_anchor("", "桐人知道答案。", NAME_MAP, None, CHARS) is None
+    assert detect_anchor("", "亚丝娜在写小说。", NAME_MAP, None, CHARS) is None
+
+
+def test_negated_speech_not_anchor():
+    assert detect_anchor("", "亚丝娜一句话没说。", NAME_MAP, None, CHARS) is None
+    assert detect_anchor("桐人没有回答：", "", NAME_MAP, None, CHARS) is None
+
+
+def test_relative_clause_subject_still_anchors():
+    # "生气的亚丝娜说道" 名字是说话人，的字短语不误伤
+    assert detect_anchor("", "生气的亚丝娜说道。", NAME_MAP, None, CHARS) == ("亚丝娜", "tag_after")
+
+
+def test_pronoun_object_not_beat():
+    assert detect_anchor("对她说：", "", NAME_MAP, "桐人", CHARS) is None

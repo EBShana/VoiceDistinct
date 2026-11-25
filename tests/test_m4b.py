@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from voicedistinct.audio.assemble import AssembleError
-from voicedistinct.audio.m4b import build_m4b, probe_chapters
+from voicedistinct.audio.m4b import _concat_path, build_m4b, probe_chapters
 
 pytestmark = pytest.mark.skipif(
     shutil.which("ffmpeg") is None, reason="需要 ffmpeg"
@@ -49,6 +49,18 @@ def test_m4b_special_chars_in_title(tmp_path):
     build_m4b([(a, "第=一;章#")], out, title="书=名;#")
     chapters = probe_chapters(out)
     assert chapters[0]["tags"]["title"] == "第=一;章#"
+
+
+def test_concat_path_escapes_apostrophe(tmp_path):
+    p = tmp_path / "it's.mp3"
+    assert _concat_path(p) == p.resolve().as_posix().replace("'", "'\\''")
+
+
+def test_m4b_apostrophe_filename(tmp_path):
+    a = _mp3(tmp_path / "it's a chapter.mp3", 1)
+    out = tmp_path / "book.m4b"
+    build_m4b([(a, "章")], out, title="t")
+    assert out.exists()
 
 
 def test_m4b_empty_raises(tmp_path):

@@ -17,6 +17,11 @@ def _probe_duration(path: Path) -> float:
     return float(proc.stdout.strip()) if proc.stdout.strip() else 0.0
 
 
+def _concat_path(p: Path) -> str:
+    # concat demuxer 单引号内的撇号必须写成 '\''（闭引号+转义引号+开引号）
+    return p.resolve().as_posix().replace("'", "'\\''")
+
+
 def _meta_escape(value: str) -> str:
     for ch in ("\\", "=", ";", "#", "\n"):
         value = value.replace(ch, "\\" + ch)
@@ -85,7 +90,7 @@ def build_m4b(
     try:
         list_file = tmp / "concat.txt"
         list_file.write_text(
-            "\n".join(f"file '{p.resolve().as_posix()}'" for p, _ in chapters),
+            "\n".join(f"file '{_concat_path(p)}'" for p, _ in chapters),
             encoding="utf-8",
         )
         meta = [";FFMETADATA1", f"title={_meta_escape(title)}"]

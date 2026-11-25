@@ -49,6 +49,11 @@ def post_with_retry(
                 continue
             resp.raise_for_status()
             return resp
+        except httpx.HTTPStatusError as exc:
+            # 4xx（除 429）是请求本身的问题，重试无意义，直接失败
+            raise TTSError(
+                f"TTS HTTP {exc.response.status_code}: {exc.response.text[:200]}"
+            ) from exc
         except httpx.HTTPError as exc:
             last_err = exc
             time.sleep(min(2**attempt, 8))
