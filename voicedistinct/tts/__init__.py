@@ -15,6 +15,9 @@ def build_backend(name: str, settings: Settings) -> TTSBackend:
             settings.mimo_base_url,
             tts_model=settings.mimo_tts_model,
             clone_model=settings.mimo_clone_model,
+            male_voice=settings.mimo_male_voice,
+            female_voice=settings.mimo_female_voice,
+            narrator_voice=settings.mimo_narrator_voice,
         )
     if name == "qwen_local":
         if not settings.qwen_tts_endpoint:

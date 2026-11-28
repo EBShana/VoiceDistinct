@@ -94,6 +94,61 @@ def test_segments_save_replace_list(store):
     assert store.list_segments(bid, 5) == []
 
 
+def test_book_change_invalidates_only_changed_chapter(store):
+    bid = store.add_book(Book("/x", "t", None, [
+        Chapter(0, "第一章", "旧正文"), Chapter(1, "第二章", "保持"),
+    ]))
+    store.save_segments(bid, 0, [
+        Segment(0, "dialogue", "旧台词", "桐人", 0.75, "llm"),
+    ])
+    store.save_segments(bid, 1, [
+        Segment(0, "dialogue", "保留台词", "亚丝娜", 0.75, "llm"),
+    ])
+    store.add_book(Book("/x", "t", None, [
+        Chapter(0, "第一章", "新正文"), Chapter(1, "第二章", "保持"),
+    ]))
+    assert store.list_segments(bid, 0) == []
+    assert store.list_segments(bid, 1)[0]["text"] == "保留台词"
+
+
+def test_book_unchanged_keeps_segments(store):
+    book = Book("/x", "t", None, [Chapter(0, "第一章", "正文")])
+    bid = store.add_book(book)
+    store.save_segments(bid, 0, [
+        Segment(0, "dialogue", "台词", "桐人", 0.75, "llm"),
+    ])
+    store.add_book(book)
+    assert store.list_segments(bid, 0)[0]["speaker"] == "桐人"
+
+
+def test_add_character_merges_and_keeps_voice(store):
+    bid = store.add_book(Book("/x", "t", None, []))
+    store.save_characters(bid, [Character(name="A", gender="男")])
+    aid = store.add_voice_asset("v", "preset", provider_voice_id="1")
+    store.assign_voice(bid, "A", aid)
+    store.add_character(bid, Character(name="B", gender="女", aliases=["小B"]))
+    store.add_character(bid, Character(
+        name="A", aliases=["小A"], speaking_style="冷淡",
+    ))
+    chars = {c["name"]: c for c in store.list_characters(bid)}
+    assert chars["B"]["aliases"] == ["小B"]
+    assert chars["A"]["aliases"] == ["小A"]
+    assert chars["A"]["speaking_style"] == "冷淡"
+    assert chars["A"]["voice_asset_id"] == aid
+
+
+def test_fix_segment_speaker_can_promote_narration(store):
+    bid = store.add_book(Book("/x", "t", None, [Chapter(0, "第一章", "正文")]))
+    store.save_segments(bid, 0, [
+        Segment(0, "narration", "你好。", "旁白", 1.0, "rule"),
+    ])
+    assert store.fix_segment_speaker(bid, 0, 0, "桐人", kind="dialogue")
+    row = store.list_segments(bid, 0)[0]
+    assert row["kind"] == "dialogue"
+    assert row["speaker"] == "桐人"
+    assert row["source"] == "manual"
+
+
 def test_fix_segment_speaker(store):
     bid = store.add_book(Book("/x", "t", None, [Chapter(0, "第一章", "正文")]))
     store.save_segments(bid, 0, [

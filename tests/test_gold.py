@@ -125,6 +125,56 @@ def test_interactive_review_shows_full_context(pipeline, monkeypatch, capsys, tm
     assert f"上文：{narr}" in out
 
 
+def test_add_character_and_fix_new_speaker(pipeline, capsys):
+    book, settings, _, _ = pipeline
+    assert main(["run", str(book)]) == 0
+    assert main([
+        "add-character", str(book), "新角色",
+        "--gender", "女", "--alias", "小新",
+    ]) == 0
+    out = capsys.readouterr().out
+    assert "新角色" in out
+    assert main(["fix", str(book), "1", "2", "新角色"]) == 0
+    assert _segments(settings, book)[2]["speaker"] == "新角色"
+    # 别称也应能用于 fix
+    assert main(["fix", str(book), "1", "2", "小新"]) == 0
+    assert _segments(settings, book)[2]["speaker"] == "新角色"
+
+
+def test_review_narration_lists_and_fix_dialogue(pipeline, tmp_path, capsys):
+    _, settings, _, _ = pipeline
+    book = tmp_path / "narr.txt"
+    book.write_text("第一章 测试\n——你好。\n", encoding="utf-8")
+    assert main(["run", str(book)]) == 0
+    capsys.readouterr()
+    assert main(["review", str(book), "--narration"]) == 0
+    out = capsys.readouterr().out
+    assert "旁白" in out
+    assert "——你好。" in out
+    assert main(["fix", str(book), "1", "0", "桐人", "--dialogue"]) == 0
+    seg = _segments(settings, book)[0]
+    assert seg["kind"] == "dialogue"
+    assert seg["speaker"] == "桐人"
+    assert seg["source"] == "manual"
+    # 重新标注仍应保留旁白→对话的人工修改
+    assert main(["annotate", str(book), "--chapter", "1"]) == 0
+    seg = _segments(settings, book)[0]
+    assert seg["kind"] == "dialogue"
+    assert seg["speaker"] == "桐人"
+
+
+def test_interactive_review_promotes_narration(pipeline, tmp_path, monkeypatch):
+    _, settings, _, _ = pipeline
+    book = tmp_path / "narr2.txt"
+    book.write_text("第一章 测试\n——你好。\n", encoding="utf-8")
+    assert main(["run", str(book)]) == 0
+    monkeypatch.setattr("builtins.input", lambda *a: "桐人")
+    assert main(["review", str(book), "--narration", "-i"]) == 0
+    seg = _segments(settings, book)[0]
+    assert seg["kind"] == "dialogue"
+    assert seg["speaker"] == "桐人"
+
+
 def test_gold_list(pipeline, capsys):
     book, _, _, _ = pipeline
     assert main(["run", str(book)]) == 0

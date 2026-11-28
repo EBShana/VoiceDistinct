@@ -3,9 +3,10 @@ from dataclasses import dataclass
 
 from .anchors import _VERB_RE
 
-# 同式引号可嵌套（「…「自我」…」），按深度配对，回到 0 层才闭合
-_QUOTE_PAIRS = (("“", "”"), ("「", "」"), ("『", "』"))
-_QUOTE_CHARS = "“”「」『』"
+# 同式引号可嵌套（「…「自我」…」），按深度配对，回到 0 层才闭合。
+# ASCII 双引号左右相同，按奇偶交替配对；也支持中文排版混用的英文引号。
+_QUOTE_PAIRS = (("“", "”"), ("「", "」"), ("『", "』"), ('"', '"'))
+_QUOTE_CHARS = "“”「」『』\""
 _SENTENCE_END = "。！？!?…"
 # 发声动词后只允许轻量补语（"喊了声"/"补充了一句"），排除"说起来比起"这类话语标记
 _TAG_BEFORE = re.compile(rf"(?:{_VERB_RE})(?:了)?(?:一?[句声])?[^。！？\n]{{0,2}}$")
@@ -14,6 +15,17 @@ _TAG_BEFORE = re.compile(rf"(?:{_VERB_RE})(?:了)?(?:一?[句声])?[^。！？\n
 def _quote_spans(text: str) -> list[tuple[int, int]]:
     spans = []
     for opener, closer in _QUOTE_PAIRS:
+        if opener == closer:
+            # ASCII 双引号没有左右之分，成对交替
+            start = -1
+            for i, ch in enumerate(text):
+                if ch == opener:
+                    if start < 0:
+                        start = i
+                    else:
+                        spans.append((start, i + 1))
+                        start = -1
+            continue
         depth = 0
         start = -1
         for i, ch in enumerate(text):

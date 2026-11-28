@@ -13,7 +13,7 @@
   - M4B：QuickTime 章节轨、内封字幕、原书封面
   - EPUB3 Media Overlays：在原 EPUB 上注入音频与 SMIL，保留封面插图，朗读时文字高亮跟读
 - **金标闭环**：人工复核沉淀为金标 → 反哺 LLM few-shot 示例 → 评测准确率并校准复核阈值
-- **读音规则**：`pronunciation.json` 集中配置 TTS 读音替换（字幕与原文保持原样）
+- **读音规则**：`pronunciation.json` 集中配置 TTS 读音替换（字幕使用实际朗读文本，EPUB 原文与高亮保持不变）
 
 ## 环境要求
 
@@ -57,7 +57,10 @@ voicedistinct synth "book.epub"               # 合成（--chapter N 只合第 N
 voicedistinct review "book.epub"              # 列出待复核对话
 voicedistinct review "book.epub" -i           # 交互复核：回车=确认 / 输入角色名=修正 / s=跳过 / q=退出
 voicedistinct review "book.epub" --sample 20  # 额外随机抽查 20 句高置信度对话（锚点/parity 盲区）
+voicedistinct review "book.epub" --narration  # 列出旁白段，人工发现被漏判成旁白的台词
 voicedistinct fix "book.epub" 2 35 雪之下雪乃  # 直接修正第 2 章段 35
+voicedistinct fix "book.epub" 2 35 雪之下雪乃 --dialogue  # 把误判为旁白的台词改回对话
+voicedistinct add-character "book.epub" 新角色 --gender 女 --alias 小新  # 补充 LLM 漏掉的角色
 voicedistinct confirm "book.epub" 2 5 6 7     # 批量确认正确段
 
 voicedistinct gold list "book.epub"           # 查看已标记金标
@@ -72,7 +75,7 @@ voicedistinct evaluate "book.epub" --gold "data/gold/<书名>.json"
 
 ## 音色定制
 
-默认男角色用苏打、女角色用冰糖、旁白用白桦（MiMo 预设）。
+默认男角色用苏打、女角色用冰糖、旁白用白桦（MiMo 预设），可用 `MIMO_MALE_VOICE` / `MIMO_FEMALE_VOICE` / `MIMO_NARRATOR_VOICE` 覆盖；`NARRATOR_VOICE` 优先级更高。
 
 ```bash
 voicedistinct voices add --name "我的声音" --kind reference ref.wav --ref-text "参考音原话"
@@ -87,7 +90,7 @@ voicedistinct voices assign "book.epub" 桐人 我的声音
 
 ## 读音规则
 
-编辑 `pronunciation.json`（TTS 合成前替换，字幕与 EPUB 原文不受影响）：
+编辑 `pronunciation.json`（源码仓库根目录；安装包读取包内 `voicedistinct/data/pronunciation.json`，也可用 `PRONUNCIATION_FILE` 指定自定义文件）：
 
 ```json
 {"塚": "肿", "-": ""}
@@ -101,6 +104,8 @@ voicedistinct voices assign "book.epub" 桐人 我的声音
 | `LLM_THINKING` | MiMo 思考模式，归属任务建议 `disabled` | 空 |
 | `TTS_BACKEND` | `mimo` 或 `qwen_local` | `mimo` |
 | `MIMO_API_KEY` / `MIMO_BASE_URL` | MiMo TTS | 官方地址 |
+| `MIMO_MALE_VOICE` / `MIMO_FEMALE_VOICE` / `MIMO_NARRATOR_VOICE` | MiMo 默认预设音色 | 苏打 / 冰糖 / 白桦 |
+| `PRONUNCIATION_FILE` | 自定义读音表路径 | 仓库或包内默认 |
 | `QWEN_TTS_ENDPOINT` / `QWEN_TTS_MODEL` | vLLM-Omni 部署地址与模型 | — |
 | `TTS_CONCURRENCY` | 并发合成请求数 | 3 |
 | `NARRATOR_VOICE` | 旁白音色覆盖 | 后端默认 |

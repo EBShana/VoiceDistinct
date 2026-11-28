@@ -120,7 +120,7 @@ def synth_chapter(
     seen: set[Path] = set()
     with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
         futures = {p: pool.submit(run, j) for p, j in unique.items()}
-        for seg, _, _, wav_path in jobs:
+        for seg, text, _, wav_path in jobs:
             _, _, cached, error = futures[wav_path].result()
             if wav_path in seen:
                 cached = True
@@ -131,7 +131,8 @@ def synth_chapter(
                     outcome.failed.append((seg["index"], error))
                 else:
                     outcome.wav_paths.append(wav_path)
-                    outcome.segments.append(seg)
+                    # 保留实际朗读文本，供字幕与音频保持一致
+                    outcome.segments.append({**seg, "spoken_text": text})
                     if cached:
                         outcome.cached += 1
                     else:

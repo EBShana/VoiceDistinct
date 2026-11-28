@@ -24,6 +24,9 @@ class Settings:
     data_dir: Path
     llm_thinking: str = ""
     review_threshold: float = 0.8
+    mimo_male_voice: str = "苏打"
+    mimo_female_voice: str = "冰糖"
+    mimo_narrator_voice: str = "白桦"
 
     @classmethod
     def from_env(cls, env_file: str | Path | None = None) -> "Settings":
@@ -46,6 +49,9 @@ class Settings:
             data_dir=Path(os.getenv("DATA_DIR", "./data")),
             llm_thinking=os.getenv("LLM_THINKING", ""),
             review_threshold=float(os.getenv("REVIEW_THRESHOLD") or "0.8"),
+            mimo_male_voice=os.getenv("MIMO_MALE_VOICE", "苏打"),
+            mimo_female_voice=os.getenv("MIMO_FEMALE_VOICE", "冰糖"),
+            mimo_narrator_voice=os.getenv("MIMO_NARRATOR_VOICE", "白桦"),
         )
 
     def require_llm_key(self) -> None:

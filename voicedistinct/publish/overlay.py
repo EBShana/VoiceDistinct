@@ -208,96 +208,127 @@ def _augment(zin, chapters, out_path, pronunciation) -> dict:
     matched = unmatched = 0
     id_counter = 0
 
-    for ci, ch in enumerate(chapters):
-        n = f"{ci + 1:03d}"
-        srts = parse_srt(ch.srt)
-        prepared = [seg for seg, _ in prepare_segments(ch.segments, pronunciation)]
-        if len(prepared) != len(srts):
-            raise ValueError(
-                f"「{ch.title}」字幕条数({len(srts)})与段数({len(prepared)})不一致，请重跑 synth"
-            )
+    # 同一 XHTML 可能包含多章：按文档分组，共用一份 SMIL。
+    # 否则同一个 manifest item 的 media-overlay 会被后一章覆盖，前一章无法播放。
+    groups: dict[str, list[tuple[int, AugChapter]]] = {}
+    for chapter_no, ch in enumerate(chapters):
+        key = ch.docs[0] if ch.docs else f"__no_doc_{chapter_no}"
+        groups.setdefault(key, []).append((chapter_no, ch))
+
+    for doc_key, group in groups.items():
+        if not doc_key or doc_key.startswith("__no_doc_"):
+            raise ValueError(f"「{group[0][1].title}」没有可注入的原文文档")
+        if doc_key not in items_by_zip:
+            raise ValueError(f"EPUB manifest 中找不到文档：{doc_key}")
+        if doc_key not in doc_trees:
+            doc_trees[doc_key] = etree.fromstring(zin.read(doc_key), _PARSER)
+
         entries = []
         stream_parts = []
         pos = 0
-        for doc in ch.docs:
-            if doc not in doc_trees:
-                doc_trees[doc] = etree.fromstring(zin.read(doc), _PARSER)
-            for el, text in _leaf_entries(doc_trees[doc]):
-                entries.append((el, doc, pos, pos + len(text)))
-                stream_parts.append(text)
-                pos += len(text)
+        for el, text in _leaf_entries(doc_trees[doc_key]):
+            entries.append((el, doc_key, pos, pos + len(text)))
+            stream_parts.append(text)
+            pos += len(text)
         stream = "".join(stream_parts)
-        pos = 0
 
-        audio_zip = posixpath.join(opf_dir, "vd-audio", f"ch{n}.mp3")
-        smil_zip = posixpath.join(opf_dir, "vd-overlays", f"ch{n}.smil")
+        group_n = f"{group[0][0] + 1:03d}"
+        smil_zip = posixpath.join(opf_dir, "vd-overlays", f"ch{group_n}.smil")
         smil_dir = posixpath.dirname(smil_zip)
-        new_files[audio_zip] = ch.mp3.read_bytes()
-
         pars = []
-        heading = next(
-            (el for el, _, _, _ in entries if _local(el) in ("h1", "h2", "h3")),
-            entries[0][0] if entries else None,
-        )
-        for seg, srt in zip(prepared, srts):
-            if seg is prepared[0] and seg["text"].strip() == ch.title.strip() and heading is not None:
-                targets = [heading]
-            else:
-                needle = _norm(seg["text"])
-                idx = stream.find(needle, pos) if needle else -1
-                if idx < 0:
-                    unmatched += 1
-                    continue
-                end = idx + len(needle)
-                targets = [el for el, _, s, e in entries if s < end and e > idx]
-                pos = end
-            for ti, el in enumerate(targets):
-                id_counter += 1
-                frag = _attr(_ensure_id(el, id_counter))
-                doc = next(d for e, d, _, _ in entries if e is el)
-                href = _attr(posixpath.relpath(doc, smil_dir))
-                par = f'<par id="p{len(pars)}">\n<text src="{href}#{frag}"/>\n'
-                if ti == 0:
-                    par += (
-                        f'<audio src="{_attr(posixpath.relpath(audio_zip, smil_dir))}" '
-                        f'clipBegin="{_clock(srt.start_ms)}" clipEnd="{_clock(srt.end_ms)}"/>\n'
-                    )
-                # 跨元素长句音频只播一次，其余元素仅文本高亮，避免重复播放
-                pars.append(par + "</par>")
-            matched += 1
+        group_ms = 0
+        group_docs: set[str] = set()
+        cursor = 0
+
+        for chapter_no, ch in group:
+            n = f"{chapter_no + 1:03d}"
+            group_docs.update(ch.docs)
+            srts = parse_srt(ch.srt)
+            prepared = [seg for seg, _ in prepare_segments(ch.segments, pronunciation)]
+            if len(prepared) != len(srts):
+                raise ValueError(
+                    f"「{ch.title}」字幕条数({len(srts)})与段数({len(prepared)})不一致，请重跑 synth"
+                )
+            audio_zip = posixpath.join(opf_dir, "vd-audio", f"ch{n}.mp3")
+            new_files[audio_zip] = ch.mp3.read_bytes()
+
+            for seg, srt in zip(prepared, srts):
+                if seg is prepared[0] and seg["text"].strip() == ch.title.strip():
+                    # 标题定位到本章自己的 h1/h2/h3，不能复用整个文档的第一个标题
+                    title = _norm(seg["text"])
+                    idx = stream.find(title, cursor) if title else -1
+                    targets = []
+                    if idx >= 0:
+                        end = idx + len(title)
+                        targets = [
+                            el for el, _, s, e in entries
+                            if s < end and e > idx and _local(el) in ("h1", "h2", "h3")
+                        ]
+                        if not targets:
+                            targets = [el for el, _, s, e in entries if s < end and e > idx]
+                        cursor = max(cursor, end)
+                    if not targets:
+                        targets = [
+                            el for el, _, _, e in entries
+                            if e > cursor and _local(el) in ("h1", "h2", "h3")
+                        ][:1]
+                else:
+                    needle = _norm(seg["text"])
+                    idx = stream.find(needle, cursor) if needle else -1
+                    if idx < 0:
+                        unmatched += 1
+                        continue
+                    end = idx + len(needle)
+                    targets = [el for el, _, s, e in entries if s < end and e > idx]
+                    cursor = end
+                for ti, el in enumerate(targets):
+                    id_counter += 1
+                    frag = _attr(_ensure_id(el, id_counter))
+                    doc = next(d for e, d, _, _ in entries if e is el)
+                    href = _attr(posixpath.relpath(doc, smil_dir))
+                    par = f'<par id="p{len(pars)}">\n<text src="{href}#{frag}"/>\n'
+                    if ti == 0:
+                        par += (
+                            f'<audio src="{_attr(posixpath.relpath(audio_zip, smil_dir))}" '
+                            f'clipBegin="{_clock(srt.start_ms)}" clipEnd="{_clock(srt.end_ms)}"/>\n'
+                        )
+                    # 跨元素长句音频只播一次，其余元素仅文本高亮，避免重复播放
+                    pars.append(par + "</par>")
+                matched += 1
+            group_ms += srts[-1].end_ms
+
+            audio_item = etree.SubElement(manifest, f"{{{_OPF}}}item")
+            audio_item.set("id", f"vd-audio-{n}")
+            audio_item.set("href", posixpath.relpath(audio_zip, opf_dir))
+            audio_item.set("media-type", "audio/mpeg")
+
         if not pars:
-            raise ValueError(f"「{ch.title}」没有任何段能对齐到原文")
-        first_doc = ch.docs[0]
-        body = doc_trees[first_doc].find(f"{{{_XHTML}}}body")
+            raise ValueError(f"「{group[0][1].title}」没有任何段能对齐到原文")
+        body = doc_trees[doc_key].find(f"{{{_XHTML}}}body")
         id_counter += 1
-        body_id = _ensure_id(body if body is not None else doc_trees[first_doc], id_counter)
+        body_id = _ensure_id(body if body is not None else doc_trees[doc_key], id_counter)
         smil = (
             '<?xml version="1.0" encoding="utf-8"?>\n'
             f'<smil xmlns="{_SMIL_NS}" version="3.0" xmlns:epub="{_EPUB_NS}">\n'
-            f'<body><seq id="seq{n}" epub:textref="{_attr(posixpath.relpath(first_doc, smil_dir))}#{_attr(body_id)}">\n'
+            f'<body><seq id="seq{group_n}" epub:textref="{_attr(posixpath.relpath(doc_key, smil_dir))}#{_attr(body_id)}">\n'
             + "\n".join(pars)
             + "\n</seq></body>\n</smil>\n"
         )
         new_files[smil_zip] = smil.encode("utf-8")
 
-        audio_item = etree.SubElement(manifest, f"{{{_OPF}}}item")
-        audio_item.set("id", f"vd-audio-{n}")
-        audio_item.set("href", posixpath.relpath(audio_zip, opf_dir))
-        audio_item.set("media-type", "audio/mpeg")
         smil_item = etree.SubElement(manifest, f"{{{_OPF}}}item")
-        smil_item.set("id", f"vd-smil-{n}")
+        smil_item.set("id", f"vd-smil-{group_n}")
         smil_item.set("href", posixpath.relpath(smil_zip, opf_dir))
         smil_item.set("media-type", "application/smil+xml")
-        for doc in ch.docs:
+        for doc in group_docs:
             item = items_by_zip.get(doc)
             if item is not None:
-                item.set("media-overlay", f"vd-smil-{n}")
-        dur = srts[-1].end_ms
-        total_ms += dur
+                item.set("media-overlay", f"vd-smil-{group_n}")
+        total_ms += group_ms
         meta = etree.SubElement(metadata, f"{{{_OPF}}}meta")
         meta.set("property", "media:duration")
-        meta.set("refines", f"#vd-smil-{n}")
-        meta.text = _clock(dur)
+        meta.set("refines", f"#vd-smil-{group_n}")
+        meta.text = _clock(group_ms)
 
     for meta in list(metadata):
         if _local(meta) == "meta" and meta.get("property") in (

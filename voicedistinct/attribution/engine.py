@@ -40,19 +40,24 @@ def _fuzzy_speaker(name: str, name_map: dict[str, str]) -> str:
     return "男路人"
 
 
-def _call_llm(client, units, states, characters, examples=None) -> list[dict]:
+def _call_llm(
+    client, units, states, characters, examples=None, indices: list[int] | None = None
+) -> list[dict]:
     roster = [
         {
             "name": c.name,
             "aliases": [a for a in c.aliases if a not in PRONOUNS],
             "gender": c.gender,
+            "age": c.age,
+            "personality": c.personality,
             "speaking_style": c.speaking_style,
         }
         for c in characters
         if c.role != "special" and c.name not in PRONOUNS
     ]
     lines = []
-    for i, u in enumerate(units):
+    for i in (range(len(units)) if indices is None else indices):
+        u = units[i]
         if u.kind == "narration":
             lines.append(f"[{i}] 旁白：{u.text}")
         elif states[i].speaker:
@@ -75,6 +80,23 @@ def _call_llm(client, units, states, characters, examples=None) -> list[dict]:
     return [it for it in (items or []) if isinstance(it, dict)]
 
 
+def _chunk_ranges(units, max_chars: int):
+    """按字符预算把 unit 序列切成连续区间；单个超长 unit 自成一块。"""
+    if max_chars <= 0 or not units:
+        yield 0, len(units)
+        return
+    start = 0
+    size = 0
+    for i, unit in enumerate(units):
+        if i > start and size + len(unit.text) > max_chars:
+            yield start, i
+            start = i
+            size = 0
+        size += len(unit.text)
+    if start < len(units):
+        yield start, len(units)
+
+
 def annotate_chapter(
     client: LLMClient | None,
     text: str,
@@ -84,6 +106,7 @@ def annotate_chapter(
     review_threshold: float = 0.8,
     force_narration: bool = False,
     gold_lines: list[dict] | None = None,
+    chunk_chars: int = 6000,
 ) -> list[Segment]:
     if force_narration:
         # 后记是作者对读者说话，引文也不属于任何角色
@@ -133,9 +156,24 @@ def annotate_chapter(
 
     unknown = [i for i, s in states.items() if s.speaker is None]
     if unknown and client is not None:
-        for item in _call_llm(client, units, states, characters, examples):
-            i = item.get("i")
-            if i in states and states[i].speaker is None:
+        # 长章节按字符预算分块，避免整章一次性塞进提示词超出上下文
+        for start, end in _chunk_ranges(units, chunk_chars):
+            indices = list(range(start, end))
+            pending = {
+                i for i in indices
+                if i in states and states[i].speaker is None
+            }
+            if not pending:
+                continue
+            for item in _call_llm(
+                client, units, states, characters, examples, indices=indices
+            ):
+                try:
+                    i = int(item.get("i"))
+                except (TypeError, ValueError):
+                    continue
+                if i not in pending:
+                    continue
                 speaker = _fuzzy_speaker(str(item.get("speaker", "")), name_map)
                 states[i].speaker = speaker
                 states[i].source = "llm"

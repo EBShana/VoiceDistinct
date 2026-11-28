@@ -5,17 +5,21 @@ from .base import TTSBackend, VoiceSpec
 
 _MIMO_GENDER_VOICES = {"男": "苏打", "女": "冰糖"}
 _MIMO_NARRATOR = "白桦"
-_MIMO_PASSERBY_VOICES = {"男路人": "苏打", "女路人": "冰糖"}
 
 
-def _default_voice_id(backend_name: str, speaker: str, gender: str) -> str:
-    if backend_name != "mimo":
+def _default_voice_id(backend: TTSBackend, speaker: str, gender: str) -> str:
+    if backend.name != "mimo":
         return ""
+    male = getattr(backend, "male_voice", "") or _MIMO_GENDER_VOICES["男"]
+    female = getattr(backend, "female_voice", "") or _MIMO_GENDER_VOICES["女"]
+    narrator = getattr(backend, "narrator_voice", "") or _MIMO_NARRATOR
     if speaker == "旁白":
-        return _MIMO_NARRATOR
-    if speaker in _MIMO_PASSERBY_VOICES:
-        return _MIMO_PASSERBY_VOICES[speaker]
-    return _MIMO_GENDER_VOICES.get(gender, _MIMO_NARRATOR)
+        return narrator
+    if speaker == "男路人":
+        return male
+    if speaker == "女路人":
+        return female
+    return male if gender == "男" else female if gender == "女" else narrator
 
 
 def resolve_voices(
@@ -32,9 +36,16 @@ def resolve_voices(
     for row in store.list_characters(book_id):
         name = row["name"]
         gender = row["gender"]
-        style = row["speaking_style"]
+        # age/personality 也参与 MiMo 风格提示，避免只抽取不使用
+        if backend.name == "mimo":
+            style = "，".join(
+                part for part in (row["age"], row["personality"], row["speaking_style"])
+                if part
+            )
+        else:
+            style = row["speaking_style"]
         default_id = narrator_voice if name == "旁白" and narrator_voice else ""
-        default_id = default_id or _default_voice_id(backend.name, name, gender)
+        default_id = default_id or _default_voice_id(backend, name, gender)
         fallback = VoiceSpec(name, "preset", default_id, style=style)
 
         asset = assets.get(row["voice_asset_id"]) if row["voice_asset_id"] else None

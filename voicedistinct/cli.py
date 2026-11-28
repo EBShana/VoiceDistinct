@@ -80,6 +80,31 @@ def _cmd_characters(args) -> int:
     return 0
 
 
+def _cmd_add_character(args) -> int:
+    settings = Settings.from_env()
+    store = _open_store(settings)
+    book_id = store.get_book_id(str(Path(args.path).resolve()))
+    if book_id is None:
+        store.close()
+        raise SystemExit(f"书籍未导入：{args.path}（先运行 characters 命令）")
+    store.add_character(
+        book_id,
+        Character(
+            name=args.name,
+            aliases=args.alias or [],
+            gender=args.gender,
+            age=args.age,
+            personality=args.personality,
+            speaking_style=args.speaking_style,
+            role=args.role,
+        ),
+    )
+    store.close()
+    aliases = f"（{'/'.join(args.alias)}）" if args.alias else ""
+    print(f"已添加/更新角色：{args.name}{aliases}；重跑 annotate 后可作为说话人")
+    return 0
+
+
 def _gold_examples(segments: list[dict], limit: int = 20) -> list[dict]:
     by_speaker: dict[str, list[dict]] = {}
     for s in segments:
@@ -106,6 +131,8 @@ def _cmd_annotate(args) -> int:
     book_id = store.get_book_id(str(Path(args.path).resolve()))
     if book_id is None:
         raise SystemExit(f"书籍未导入：{args.path}（先运行 characters 命令）")
+    # 书源内容变更时同步章节，让改动章节的旧标注先失效
+    book_id = store.add_book(book)
     rows = store.list_characters(book_id)
     characters = [
         Character(
@@ -143,6 +170,7 @@ def _cmd_annotate(args) -> int:
                 client, ch.text, characters,
                 examples=examples, review_threshold=settings.review_threshold,
                 force_narration=afterword, gold_lines=gold_lines,
+                chunk_chars=getattr(args, "chunk_chars", 6000),
             )
             store.save_segments(book_id, ch.index, segments)
             all_segments.extend(
@@ -197,6 +225,8 @@ def _cmd_synth(args) -> int:
     book_id = store.get_book_id(str(Path(args.path).resolve()))
     if book_id is None:
         raise SystemExit(f"书籍未导入：{args.path}（先运行 characters 命令）")
+    # 书源变化时先失效对应章节标注；若尚未重标，下面会明确报错而不是合成旧台词
+    book_id = store.add_book(book)
 
     backend = build_backend(args.backend or settings.tts_backend, settings)
     voices, warnings = resolve_voices(
@@ -257,7 +287,9 @@ def _cmd_synth(args) -> int:
             safe_title = re.sub(r'[\\/:*?"<>|]', "_", ch.title)
             mp3 = out_dir / f"{ch.index + 1:02d}_{safe_title}.mp3"
             subtitles = [
-                f"{s['speaker']}：{s['text']}" if s["kind"] == "dialogue" else s["text"]
+                f"{s['speaker']}：{s.get('spoken_text', s['text'])}"
+                if s["kind"] == "dialogue"
+                else s.get("spoken_text", s["text"])
                 for s in outcome.segments
             ]
             duration = assemble_chapter(
@@ -288,13 +320,11 @@ def _cmd_run(args) -> int:
     settings = Settings.from_env()
     settings.require_llm_key()
     book = load_book(args.path)
-    resolved = str(Path(args.path).resolve())
     store = _open_store(settings)
-    book_id = store.get_book_id(resolved)
-    has_characters = book_id is not None and bool(store.list_characters(book_id))
-    annotated = set()
-    if book_id is not None:
-        annotated = {s["chapter_idx"] for s in store.list_segments(book_id)}
+    # 每次 run 都同步章节，书源改动会让对应章节的旧标注失效，避免被误跳过
+    book_id = store.add_book(book)
+    has_characters = bool(store.list_characters(book_id))
+    annotated = {s["chapter_idx"] for s in store.list_segments(book_id)}
     store.close()
 
     print("── 阶段 1/3：角色识别 ──")
@@ -313,7 +343,10 @@ def _cmd_run(args) -> int:
         if annotated:
             print(f"续跑：跳过已标注的 {len(annotated)} 章，只标注剩余 {len(missing)} 章")
         for c in missing:
-            rc = _cmd_annotate(Namespace(path=args.path, chapter=c.index + 1, json=None))
+            rc = _cmd_annotate(Namespace(
+                path=args.path, chapter=c.index + 1, json=None,
+                chunk_chars=args.chunk_chars,
+            ))
             if rc:
                 return rc
 
@@ -411,20 +444,36 @@ def _cmd_review(args) -> int:
         for s in random.sample(pool, min(args.sample, len(pool))):
             s["_sample"] = True
             pending.append(s)
+    if args.narration:
+        # 旁白段没有复核标记；列出来供人工发现被漏判成旁白的对话
+        for s in segments:
+            if s["kind"] == "narration" and (
+                args.chapter is None or s["chapter_idx"] == args.chapter - 1
+            ):
+                s["_narration"] = True
+                pending.append(s)
     if not pending:
         store.close()
-        print("没有待复核的对话段")
+        print("没有待复核的旁白段" if args.narration else "没有待复核的对话段")
         return 0
     if not args.interactive:
         store.close()
-        print(f"待复核 {len(pending)} 句：")
+        print(f"待复核 {len(pending)} 段：")
         for s in pending:
             mark = "（抽样）" if s.get("_sample") else ""
-            print(
-                f"  [第{s['chapter_idx'] + 1}章 段{s['index']}] "
-                f"{s['speaker']}（{s['source']} {s['confidence']:.2f}）{mark}：{s['text']}"
-            )
+            if s.get("_narration"):
+                print(
+                    f"  [第{s['chapter_idx'] + 1}章 段{s['index']}] "
+                    f"旁白{mark}：{s['text']}"
+                )
+            else:
+                print(
+                    f"  [第{s['chapter_idx'] + 1}章 段{s['index']}] "
+                    f"{s['speaker']}（{s['source']} {s['confidence']:.2f}）{mark}：{s['text']}"
+                )
         print(f"修正：voicedistinct fix {args.path} <章> <段> <角色>")
+        if args.narration:
+            print(f"旁白改对话：voicedistinct fix {args.path} <章> <段> <角色> --dialogue")
         print(f"交互复核：voicedistinct review {args.path} -i")
         return 0
 
@@ -438,26 +487,38 @@ def _cmd_review(args) -> int:
             return segments[i]["text"].replace("\n", " ")
         return ""
 
-    confirmed = fixed = skipped = 0
-    print(f"交互复核 {len(pending)} 句：回车=确认正确，输入角色名=修正，s=跳过，q=退出")
+    confirmed = fixed = promoted = skipped = 0
+    print(
+        f"交互复核 {len(pending)} 段：回车=确认正确，输入角色名=修正，"
+        "s=跳过，q=退出"
+    )
+    if args.narration:
+        print("旁白段：回车=保留旁白，输入角色名=转为对话")
     print(f"可用角色：{names}")
     try:
         for s in pending:
             mark = " [抽样]" if s.get("_sample") else ""
+            is_narration = bool(s.get("_narration"))
             print(
                 f"\n[第{s['chapter_idx'] + 1}章 段{s['index']}] "
-                f"当前={s['speaker']}（{s['source']} {s['confidence']:.2f}）{mark}"
+                + (f"当前=旁白{mark}" if is_narration else
+                   f"当前={s['speaker']}（{s['source']} {s['confidence']:.2f}）{mark}")
             )
             prev, nxt = context(s, -1), context(s, 1)
             if prev:
                 print(f"  上文：{prev}")
-            print(f"  台词：{s['text']}")
+            print(f"  {'旁白' if is_narration else '台词'}：{s['text']}")
             if nxt:
                 print(f"  下文：{nxt}")
+            prompt = (
+                "保留旁白/角色名转对话/s/q> " if is_narration
+                else "确认/角色名/s/q> "
+            )
             try:
-                ans = input("确认/角色名/s/q> ").strip()
+                ans = input(prompt).strip()
             except EOFError:
                 ans = "q"
+            target = None
             while ans not in ("", "s", "q"):
                 target = next(
                     (c for c in characters
@@ -468,7 +529,7 @@ def _cmd_review(args) -> int:
                     break
                 print(f"  角色不存在：{ans}（可用：{names}），请重新输入")
                 try:
-                    ans = input("确认/角色名/s/q> ").strip()
+                    ans = input(prompt).strip()
                 except EOFError:
                     ans = "q"
             if ans == "q":
@@ -477,16 +538,27 @@ def _cmd_review(args) -> int:
                 skipped += 1
                 continue
             if ans == "":
+                if is_narration:
+                    continue
                 store.confirm_segment(book_id, s["chapter_idx"], s["index"])
                 confirmed += 1
                 continue
-            store.fix_segment_speaker(book_id, s["chapter_idx"], s["index"], target["name"])
-            fixed += 1
+            store.fix_segment_speaker(
+                book_id, s["chapter_idx"], s["index"], target["name"],
+                kind="dialogue" if is_narration else None,
+            )
+            if is_narration:
+                promoted += 1
+            else:
+                fixed += 1
     except KeyboardInterrupt:
         pass
     finally:
         store.close()
-    print(f"\n本次复核：确认 {confirmed} · 修正 {fixed} · 跳过 {skipped}")
+    print(
+        f"\n本次复核：确认 {confirmed} · 修正 {fixed} · "
+        f"旁白转对话 {promoted} · 跳过 {skipped}"
+    )
     print("导出金标：voicedistinct gold export <书路径>")
     return 0
 
@@ -628,13 +700,30 @@ def _cmd_fix(args) -> int:
     )
     if target is None:
         names = "、".join(c["name"] for c in characters)
-        raise SystemExit(f"角色不存在：{args.speaker}（可用：{names}）")
-    ok = store.fix_segment_speaker(book_id, args.chapter - 1, args.index, target["name"])
+        raise SystemExit(
+            f"角色不存在：{args.speaker}（可用：{names}）\n"
+            f"可先新增：voicedistinct add-character {args.path} {args.speaker} --gender 男/女"
+        )
+    segment = store.get_segment(book_id, args.chapter - 1, args.index)
+    if segment is None:
+        store.close()
+        raise SystemExit(f"段不存在：第{args.chapter}章 段{args.index}（用 review 命令查看段号）")
+    if segment["kind"] != "dialogue" and not args.dialogue:
+        store.close()
+        raise SystemExit(
+            f"第{args.chapter}章 段{args.index} 当前是旁白；"
+            "如需改回对话请加 --dialogue"
+        )
+    ok = store.fix_segment_speaker(
+        book_id, args.chapter - 1, args.index, target["name"],
+        kind="dialogue" if args.dialogue else None,
+    )
     store.close()
     if not ok:
         raise SystemExit(f"段不存在：第{args.chapter}章 段{args.index}（用 review 命令查看段号）")
+    changed = "旁白改为对话" if segment["kind"] != "dialogue" else "修正说话人"
     print(
-        f"已修正：第{args.chapter}章 段{args.index} → {target['name']}"
+        f"已修正（{changed}）：第{args.chapter}章 段{args.index} → {target['name']}"
         "（重跑 synth 仅重新合成受影响段）"
     )
     return 0
@@ -750,6 +839,8 @@ def _cmd_epub(args) -> int:
     is_epub = Path(book.source_path).suffix.lower() == ".epub"
     store = _open_store(settings) if is_epub else None
     book_id = store.get_book_id(str(Path(args.path).resolve())) if store else None
+    if store is not None and book_id is not None:
+        book_id = store.add_book(book)
     chapters = []
     missing = []
     try:
@@ -810,10 +901,26 @@ def main(argv: list[str] | None = None) -> int:
     p_chars.add_argument("path", help="EPUB / TXT / MD 文件路径")
     p_chars.add_argument("--budget", type=int, default=4000, help="每章采样字数上限")
 
+    p_addchar = sub.add_parser(
+        "add-character", help="人工新增角色（补充 LLM 漏掉的角色）"
+    )
+    p_addchar.add_argument("path", help="EPUB / TXT / MD 文件路径")
+    p_addchar.add_argument("name", help="角色正式名")
+    p_addchar.add_argument("--alias", action="append", default=[], help="别称，可多次指定")
+    p_addchar.add_argument("--gender", default="", help="男 / 女 / 未知")
+    p_addchar.add_argument("--age", default="", help="年龄段描述")
+    p_addchar.add_argument("--personality", default="", help="性格简述")
+    p_addchar.add_argument("--speaking-style", default="", help="说话风格")
+    p_addchar.add_argument("--role", default="", help="主角/配角/路人等（默认配角）")
+
     p_anno = sub.add_parser("annotate", help="三层归属引擎标注说话人并入库")
     p_anno.add_argument("path", help="EPUB / TXT / MD 文件路径")
     p_anno.add_argument("--chapter", type=int, metavar="N", help="只标注第 N 章（1 起）")
     p_anno.add_argument("--json", metavar="OUT", help="将标注结果写入 JSON 文件")
+    p_anno.add_argument(
+        "--chunk-chars", type=int, default=6000,
+        help="长章节按字符预算分块调用 LLM（默认 6000，0 表示不分块）",
+    )
 
     p_synth = sub.add_parser("synth", help="TTS 合成并拼接为章节 MP3")
     p_synth.add_argument("path", help="EPUB / TXT / MD 文件路径")
@@ -842,6 +949,10 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--out", metavar="DIR", help="输出目录")
     p_run.add_argument("--concurrency", type=int, help="并发请求数")
     p_run.add_argument("--pause", type=float, default=0.35, help="段间停顿秒数")
+    p_run.add_argument(
+        "--chunk-chars", type=int, default=6000,
+        help="长章节标注分块字符预算（默认 6000，0 表示不分块）",
+    )
 
     p_eval = sub.add_parser("evaluate", help="金标集评测归属准确率")
     p_eval.add_argument("path", help="EPUB / TXT / MD 文件路径")
@@ -855,6 +966,8 @@ def main(argv: list[str] | None = None) -> int:
                           help="逐句交互复核：回车确认 / 输入角色名修正 / s 跳过 / q 退出")
     p_review.add_argument("--sample", type=int, metavar="N",
                           help="额外随机抽查 N 句高置信度对话（锚点/parity 盲区）")
+    p_review.add_argument("--narration", action="store_true",
+                          help="同时列出旁白段，可人工把漏判的台词转为对话")
 
     p_confirm = sub.add_parser("confirm", help="确认若干段说话人正确（沉淀为金标）")
     p_confirm.add_argument("path", help="EPUB / TXT / MD 文件路径")
@@ -879,6 +992,8 @@ def main(argv: list[str] | None = None) -> int:
     p_fix.add_argument("chapter", type=int, help="章号（1 起）")
     p_fix.add_argument("index", type=int, help="段号（review 命令中显示）")
     p_fix.add_argument("speaker", help="正确的角色名或别称")
+    p_fix.add_argument("--dialogue", action="store_true",
+                       help="把当前为旁白的段改回对话")
 
     p_voices = sub.add_parser("voices", help="音色资产管理")
     vsub = p_voices.add_subparsers(dest="voices_command", required=True)
@@ -900,6 +1015,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_parse(args)
     if args.command == "characters":
         return _cmd_characters(args)
+    if args.command == "add-character":
+        return _cmd_add_character(args)
     if args.command == "annotate":
         return _cmd_annotate(args)
     if args.command == "synth":

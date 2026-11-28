@@ -49,6 +49,22 @@ def test_gold_set_llm_flip_auto_corrected():
     assert "已标注：亚丝娜" in llm.calls[0]
 
 
+def test_roster_includes_age_and_personality():
+    chars = [
+        Character(
+            name="桐人", gender="男", age="少年", personality="冷静",
+            speaking_style="简短",
+        ),
+        Character(name="旁白", role="special"),
+    ]
+    llm = FakeLLM([])
+    annotate_chapter(llm, "“你好。”", chars)
+    prompt = llm.calls[0]
+    assert "少年" in prompt
+    assert "冷静" in prompt
+    assert "简短" in prompt
+
+
 def test_llm_narrator_judgment_becomes_narration():
     llm = FakeLLM([{"i": 1, "speaker": "旁白", "instruct": "平稳朗读"}])
     segments = annotate_chapter(llm, "他读着信。\n「亲爱的朋友。」\n", CHARS)
@@ -129,6 +145,36 @@ def test_unverified_llm_judgment_needs_review():
     dialogue = [s for s in segments if s.kind == "dialogue"]
     assert all(s.source == "llm" and s.confidence == 0.75 for s in dialogue)
     assert all(s.needs_review for s in dialogue)
+
+
+def test_long_chapter_chunks_llm_calls():
+    import re
+
+    class EchoLLM:
+        def __init__(self):
+            self.users = []
+
+        def chat_json(self, system, user, **kwargs):
+            self.users.append(user)
+            ids = [
+                int(m) for m in re.findall(r"^\[(\d+)\] 对话：", user, re.M)
+            ]
+            return {"lines": [
+                {
+                    "i": i,
+                    "speaker": "桐人" if i % 2 == 0 else "亚丝娜",
+                    "instruct": "测试",
+                }
+                for i in ids
+            ]}
+
+    text = "\n".join(f"“第{i}句。”" for i in range(30))
+    llm = EchoLLM()
+    segments = annotate_chapter(llm, text, CHARS, chunk_chars=40)
+    assert len(llm.users) > 1
+    dialogue = [s for s in segments if s.kind == "dialogue"]
+    assert len(dialogue) == 30
+    assert all(s.speaker in ("桐人", "亚丝娜") for s in dialogue)
 
 
 def test_is_afterword():

@@ -37,6 +37,20 @@ def test_mimo_gender_defaults(store):
     assert warnings == []
 
 
+def test_mimo_custom_default_voices(store):
+    backend = MiMoBackend(
+        "k", "https://api.test/v1",
+        male_voice="M", female_voice="F", narrator_voice="N",
+    )
+    voices, _ = resolve_voices(store, store.book_id, backend)
+    assert voices["桐人"].voice_id == "M"
+    assert voices["亚丝娜"].voice_id == "F"
+    assert voices["旁白"].voice_id == "N"
+    assert voices["男路人"].voice_id == "M"
+    assert voices["女路人"].voice_id == "F"
+    backend.close()
+
+
 def test_narrator_override(store):
     voices, _ = resolve_voices(store, store.book_id, _mimo(), narrator_voice="茉莉")
     assert voices["旁白"].voice_id == "茉莉"
@@ -102,3 +116,14 @@ def test_style_carried(store):
     store.save_characters(store.book_id, [Character(name="桐人", gender="男", speaking_style="冷静简短")])
     voices, _ = resolve_voices(store, store.book_id, _mimo())
     assert voices["桐人"].style == "冷静简短"
+
+
+def test_style_uses_age_and_personality(store):
+    store.save_characters(store.book_id, [
+        Character(
+            name="桐人", gender="男", age="少年", personality="冷静",
+            speaking_style="简短",
+        )
+    ])
+    voices, _ = resolve_voices(store, store.book_id, _mimo())
+    assert voices["桐人"].style == "少年，冷静，简短"

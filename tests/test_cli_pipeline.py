@@ -106,6 +106,24 @@ def test_run_end_to_end(pipeline):
     store.close()
 
 
+def test_run_reannotates_changed_book(pipeline):
+    book, settings, llm, _ = pipeline
+    assert main(["run", str(book)]) == 0
+    calls = len(llm.users)
+    book.write_text(
+        "第一章 相遇\n桐人说：“你好。”\n“新台词。”\n", encoding="utf-8"
+    )
+    assert main(["run", str(book)]) == 0
+    assert len(llm.users) > calls
+    from voicedistinct.store import Store
+    store = Store(settings.data_dir / "voicedistinct.db")
+    book_id = store.get_book_id(str(book.resolve()))
+    texts = [s["text"] for s in store.list_segments(book_id, 0)]
+    store.close()
+    assert "新台词。" in texts
+    assert "你也好。" not in texts
+
+
 def test_run_resumes_without_llm_or_tts(pipeline):
     book, settings, llm, backend = pipeline
     assert main(["run", str(book)]) == 0

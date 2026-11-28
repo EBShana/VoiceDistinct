@@ -158,6 +158,20 @@ def test_text_normalization_appends_period(tmp_path):
     assert b.calls[0][0] == "你好。"
 
 
+def test_outcome_segments_include_spoken_text(tmp_path):
+    segs = [
+        {"index": 0, "kind": "dialogue", "text": "你好", "speaker": "桐人", "instruct": ""},
+        {"index": 1, "kind": "narration", "text": "桐人说：", "speaker": "旁白", "instruct": ""},
+    ]
+    b = FakeBackend()
+    out = synth_chapter(
+        b, segs, _voices(), tmp_path / "cache", pronunciation={"好": "豪"},
+    )
+    assert [t for t, _, _ in b.calls] == ["你豪。"]
+    assert out.segments[0]["spoken_text"] == "你豪。"
+    assert out.segments[0]["text"] == "你好"
+
+
 def test_cache_key_stable():
     seg = {"text": "你好。", "speaker": "桐人", "instruct": ""}
     v = VoiceSpec("桐人", "preset", "苏打")

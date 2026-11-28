@@ -52,6 +52,29 @@ def test_consecutive_corner_quotes_separate():
     assert [u.text for u in units] == ["你好。", "再见。"]
 
 
+def test_ascii_double_quotes():
+    units = split_units('他说："你好。"然后走了。')
+    assert [u.kind for u in units] == ["narration", "dialogue", "narration"]
+    assert units[1].text == "你好。"
+    assert units[2].text == "然后走了。"
+
+
+def test_ascii_quoted_mention_not_dialogue():
+    units = split_units('他提到"自我"的重要性。')
+    assert [u.kind for u in units] == ["narration"]
+
+
+def test_consecutive_ascii_quotes_separate():
+    units = split_units('"你好。""再见。"')
+    assert [u.kind for u in units] == ["dialogue", "dialogue"]
+    assert [u.text for u in units] == ["你好。", "再见。"]
+
+
+def test_mixed_chinese_and_ascii_quotes():
+    units = split_units('“甲。”"乙。"')
+    assert [u.text for u in units] == ["甲。", "乙。"]
+
+
 def test_mention_in_narration_not_dialogue():
     units = split_units("他提到「自我」的重要性。")
     assert [u.kind for u in units] == ["narration"]

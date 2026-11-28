@@ -1,4 +1,5 @@
 import json
+from importlib import resources
 from pathlib import Path
 
 from voicedistinct.tts.pronunciation import apply_pronunciation, load_pronunciation
@@ -21,6 +22,19 @@ def test_repo_config_file_loads():
     mapping = load_pronunciation()
     assert mapping.get("塚") == "肿"
     assert mapping.get("-") == ""
+
+
+def test_packaged_config_exists():
+    packaged = resources.files("voicedistinct").joinpath("data", "pronunciation.json")
+    assert packaged.is_file()
+    assert json.loads(packaged.read_text(encoding="utf-8"))["塚"] == "肿"
+
+
+def test_env_file_override(monkeypatch, tmp_path):
+    p = tmp_path / "custom.json"
+    p.write_text(json.dumps({"塚": "种"}, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setenv("PRONUNCIATION_FILE", str(p))
+    assert load_pronunciation()["塚"] == "种"
 
 
 def test_longest_key_wins():

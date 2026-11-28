@@ -148,6 +148,81 @@ def test_missing_audio_field():
     b.close()
 
 
+def test_data_uri_audio_payload():
+    uri = "data:audio/wav;base64," + base64.b64encode(WAV).decode()
+
+    def handler(request):
+        return httpx.Response(200, json={
+            "choices": [{"message": {"audio": {"data": uri}}}],
+        })
+
+    b = _backend(handler)
+    assert b.synthesize("你好。", VoiceSpec("v", "preset", "冰糖")) == WAV
+    b.close()
+
+
+def test_non_json_response():
+    b = _backend(lambda request: httpx.Response(200, text="<html>bad gateway</html>"))
+    with pytest.raises(TTSError, match="非 JSON"):
+        b.synthesize("你好。", VoiceSpec("v", "preset", "冰糖"))
+    b.close()
+
+
+def test_invalid_base64_response():
+    def handler(request):
+        return httpx.Response(200, json={
+            "choices": [{"message": {"audio": {"data": "!!!not-base64!!!"}}}],
+        })
+
+    b = _backend(handler)
+    with pytest.raises(TTSError, match="base64"):
+        b.synthesize("你好。", VoiceSpec("v", "preset", "冰糖"))
+    b.close()
+
+
+def test_empty_audio_response():
+    def handler(request):
+        return httpx.Response(200, json={
+            "choices": [{"message": {"audio": {"data": ""}}}],
+        })
+
+    b = _backend(handler)
+    with pytest.raises(TTSError, match="空音频"):
+        b.synthesize("你好。", VoiceSpec("v", "preset", "冰糖"))
+    b.close()
+
+
+def test_error_payload_message_surfaced():
+    def handler(request):
+        return httpx.Response(200, json={"error": {"message": "quota exceeded"}})
+
+    b = _backend(handler)
+    with pytest.raises(TTSError, match="quota exceeded"):
+        b.synthesize("你好。", VoiceSpec("v", "preset", "冰糖"))
+    b.close()
+
+
+def test_reference_cache_invalidated_when_file_changes(tmp_path):
+    ref = tmp_path / "ref.wav"
+    ref.write_bytes(b"one")
+    voices = []
+
+    def handler(request):
+        voices.append(json.loads(request.content)["audio"]["voice"])
+        return _ok(request)
+
+    b = _backend(handler)
+    v = VoiceSpec("自定义", "reference", ref_audio=ref)
+    b.synthesize("你好。", v)
+    ref.write_bytes(b"two-longer")
+    b.synthesize("你好。", v)
+    assert len(voices) == 2
+    assert voices[0] != voices[1]
+    assert base64.b64decode(voices[0].split(",", 1)[1]) == b"one"
+    assert base64.b64decode(voices[1].split(",", 1)[1]) == b"two-longer"
+    b.close()
+
+
 def _rejected(request):
     return httpx.Response(200, json={"choices": [{
         "finish_reason": "content_filter",

@@ -243,6 +243,77 @@ def test_cross_element_segment_audio_once(tmp_path):
     assert pars[1].find("s:audio", NS_SMIL) is None
 
 
+def test_multi_chapter_single_xhtml_shares_one_overlay(tmp_path):
+    doc = """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head><title>两章</title></head>
+<body>
+<h1>第一章 相遇</h1>
+<p>第一章正文。</p>
+<p>重复台词。</p>
+<h2>第二章 离别</h2>
+<p>第二章正文。</p>
+<p>重复台词。</p>
+</body>
+</html>
+"""
+    src = tmp_path / "original.epub"
+    with zipfile.ZipFile(src, "w") as z:
+        z.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        z.writestr("META-INF/container.xml", _CONTAINER)
+        z.writestr("OEBPS/content.opf", _OPF)
+        z.writestr("OEBPS/Text/ch1.xhtml", doc)
+
+    def make(name, title, speaker):
+        mp3 = tmp_path / f"{name}.mp3"
+        mp3.write_bytes(b"fake-mp3")
+        srt = tmp_path / f"{name}.srt"
+        srt.write_text(
+            "1\n00:00:00,000 --> 00:00:01,000\n" + title + "\n\n"
+            "2\n00:00:01,350 --> 00:00:02,500\n" + title[0:3] + "正文。\n\n"
+            "3\n00:00:02,850 --> 00:00:03,000\n重复台词。\n",
+            encoding="utf-8",
+        )
+        segs = [
+            {"index": -1, "kind": "narration", "text": title,
+             "speaker": "旁白", "instruct": ""},
+            {"index": 0, "kind": "narration", "text": title[0:3] + "正文。",
+             "speaker": "旁白", "instruct": ""},
+            {"index": 1, "kind": "dialogue", "text": "重复台词。",
+             "speaker": speaker, "instruct": ""},
+        ]
+        return AugChapter(title, mp3, srt, ["OEBPS/Text/ch1.xhtml"], segs)
+
+    ch1 = make("a", "第一章 相遇", "桐人")
+    ch2 = make("b", "第二章 离别", "亚丝娜")
+    out = tmp_path / "aug.epub"
+    stats = augment_epub3(src, [ch1, ch2], out)
+    assert stats == {"matched": 6, "unmatched": 0, "chapters": 2}
+    with zipfile.ZipFile(out) as z:
+        opf = ET.fromstring(z.read("OEBPS/content.opf"))
+        smil = ET.fromstring(z.read("OEBPS/vd-overlays/ch001.smil"))
+        doc_tree = ET.fromstring(z.read("OEBPS/Text/ch1.xhtml"))
+    items = {i.get("id"): i for i in opf.findall("opf:manifest/opf:item", NS_OPF)}
+    # 同一文档只能挂一个 media-overlay，两章共用一份 SMIL
+    assert items["ch1"].get("media-overlay") == "vd-smil-001"
+    assert "vd-smil-002" not in items
+    pars = smil.findall(".//s:par", NS_SMIL)
+    assert len(pars) == 6
+    audio = [p.find("s:audio", NS_SMIL).get("src") for p in pars if p.find("s:audio", NS_SMIL) is not None]
+    assert audio == ["../vd-audio/ch001.mp3"] * 3 + ["../vd-audio/ch002.mp3"] * 3
+    # 两条“重复台词。”必须分别指向第一、第二段，不能都落在第一段
+    frags = [p.find("s:text", NS_SMIL).get("src").split("#")[1] for p in pars]
+    assert frags[2] != frags[5]
+    ps = doc_tree.findall(".//x:p", NS_X)
+    assert frags[2] == ps[1].get("id")
+    assert frags[5] == ps[3].get("id")
+    durations = [
+        m.text for m in opf.findall("opf:metadata/opf:meta", NS_OPF)
+        if m.get("property") == "media:duration" and not m.get("refines")
+    ]
+    assert durations == ["0:00:06.000"]
+
+
 def test_attr_escapes_xml():
     from voicedistinct.publish.overlay import _attr
 
