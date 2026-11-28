@@ -1,9 +1,16 @@
 services:
   app:
-    build: .
+    build:
+      context: .
+      args:
+        DEBIAN_MIRROR: mirrors.aliyun.com
+        PIP_INDEX_URL: https://pypi.tuna.tsinghua.edu.cn/simple
     env_file: .env
     environment:
       DATA_DIR: /data
       PYTHONUNBUFFERED: "1"
     volumes:
       - ./data:/data
+    # CLI 容器默认无参数会退出，这里让容器常驻，便于 docker compose exec 执行 voicedistinct
+    command: ["sleep", "infinity"]
+    restart: unless-stopped
